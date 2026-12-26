@@ -186,22 +186,6 @@ def delete_account(account_id: str, user: User = Depends(get_current_user), db: 
     return {"ok": True}
 
 
-@router.get("/{account_id}/reconcile")
-def reconcile_account(account_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    acct = db.query(TradingAccount).filter(TradingAccount.id == account_id, TradingAccount.user_id == user.id).first()
-    if not acct:
-        raise HTTPException(status_code=404, detail="Trading account not found.")
-    trades = db.query(Trade).filter(Trade.account_id == acct.id, Trade.user_id == user.id).all()
-    init_bal, flows = get_initial_balance_and_flows(db, user.id, acct.id)
-    rec = reconcile_account_balance(
-        initial_balance=init_bal,
-        recorded_balance=to_decimal(acct.current_balance),
-        trades=trades_to_records(trades),
-        cash_flows=flows,
-    )
-    return {"account_id": acct.id, "account_name": acct.name, "currency": acct.currency, **rec}
-
-
 @router.get("/{account_id}/transactions")
 def list_transactions(account_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     acct = db.query(TradingAccount).filter(TradingAccount.id == account_id, TradingAccount.user_id == user.id).first()
@@ -297,3 +281,16 @@ def reconcile_account(account_id: str, user: User = Depends(get_current_user), d
         cash_flows=flows,
     )
     return {"account_id": acct.id, "account_name": acct.name, "currency": acct.currency, **rec}
+
+
+@router.post("/{account_id}/reconcile/fix")
+def fix_account_balance(account_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Explicitly recompute and persist current_balance from initial_balance + cash flows + realized trades."""
+    acct = db.query(TradingAccount).filter(TradingAccount.id == account_id, TradingAccount.user_id == user.id).first()
+    if not acct:
+        raise HTTPException(status_code=404, detail="Trading account not found.")
+    new_bal = recalculate_account_balance(db, acct.id, user.id)
+    invalidate_user_cache(user.id)
+    log_audit(db, user.id, "account.reconcile_fix", "trading_account", acct.id, {"new_balance": float(new_bal)})
+    db.commit()
+    return {"ok": True, "account_id": acct.id, "new_balance": safe_float(new_bal, 2)}

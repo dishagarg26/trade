@@ -216,9 +216,10 @@ export default function DashboardPage() {
             sub: `${m.winning_days}W / ${m.trading_days} days`,
           },
           {
-            label: "Avg Win / Avg Loss",
-            value: `${formatCurrency(m.avg_win, currency)} / ${formatCurrency(m.avg_loss, currency)}`,
-            sub: `Planned R:R ${m.avg_planned_rr ?? "—"}`,
+            label: "Avg Win / Loss",
+            value: formatCurrency(m.avg_win, currency),
+            sub: `Avg loss ${formatCurrency(m.avg_loss, currency)} · R:R ${m.avg_planned_rr ?? "—"}`,
+            tone: "text-profit",
           },
           {
             label: "Total Costs",

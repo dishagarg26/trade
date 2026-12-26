@@ -240,6 +240,7 @@ def seed_synthetic_demo_workspace(db: Session, user_id: str, seed: int = 2025) -
         exit_dt = entry_dt + timedelta(minutes=dur_min)
         if exit_dt > now:
             exit_dt = now - timedelta(minutes=5)
+            entry_dt = exit_dt - timedelta(minutes=dur_min)
 
         sym, exch, ac, mult, base_p = rng.choice(instruments)
         direction = rng.choice(["long", "short"])
@@ -387,10 +388,11 @@ def seed_synthetic_demo_workspace(db: Session, user_id: str, seed: int = 2025) -
         if mistakes and mistakes[0] in all_tags:
             db.add(TradeTag(trade_id=trade.id, tag_id=all_tags[mistakes[0]].id))
 
-        if acct.id == acct_main.id:
-            net_sum_main += m["net_pnl"]  # type: ignore[operator]
-        else:
-            net_sum_prop += m["net_pnl"]  # type: ignore[operator]
+        if not is_open:
+            if acct.id == acct_main.id:
+                net_sum_main += m["net_pnl"]  # type: ignore[operator]
+            else:
+                net_sum_prop += m["net_pnl"]  # type: ignore[operator]
 
     acct_main.current_balance = acct_main.initial_balance + Decimal("2500.00") + net_sum_main
     acct_prop.current_balance = acct_prop.initial_balance + net_sum_prop

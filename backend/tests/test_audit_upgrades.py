@@ -269,3 +269,17 @@ def test_reconcile_ai_auto_tag_rules_and_entitlements(client: TestClient):
     assert applied["tagged"] == 1
     plan = client.get("/api/v1/ai/pre-market-plan", headers=h).json()
     assert len(plan["checklist"]) >= 1
+
+
+def test_seeded_demo_accounts_reconcile_and_timestamps_ordered(client: TestClient):
+    h = _auth(client, "seedcheck@example.com")
+    client.post("/api/v1/auth/onboarding", headers=h, json={"create_account": False, "load_synthetic_demo": True})
+    accts = client.get("/api/v1/accounts", headers=h).json()
+    assert len(accts) >= 2
+    for a in accts:
+        rec = client.get(f"/api/v1/accounts/{a['id']}/reconcile", headers=h).json()
+        assert rec["is_reconciled"] is True, f"Account {a['name']} failed reconcile: {rec}"
+    trades = client.get("/api/v1/trades?page_size=100", headers=h).json()["items"]
+    for t in trades:
+        if t["exit_time"]:
+            assert t["entry_time"] <= t["exit_time"], f"Inverted timestamps on {t['id']}"
