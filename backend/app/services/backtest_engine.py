@@ -1,16 +1,20 @@
-"""Backtesting & Simulation Engine.
+"""Backtesting & Simulation Engine (v2 — Gap-Aware, Multipliers, Margin, Partial Close).
 
 EXECUTION & ANTI-LOOK-AHEAD POLICY:
 -----------------------------------
-1. Only candles at index <= current_bar_index are visible to the user & chart.
-2. Market orders fill on the current bar's close adjusted by half-spread + slippage.
-3. Pending Limit / Stop orders are evaluated strictly on *future* bars when advancing.
-4. Ambiguous SL/TP rule (both Stop-Loss and Take-Profit touched inside the same candle):
-   - Default policy `conservative_sl_first`: assumes Stop-Loss triggers first (worst-case).
-   - Optional policy `tp_first`: assumes Take-Profit triggers first.
-   Both outcomes are recorded transparently in `exit_reason` (`sl_tp_ambiguous_sl` / `sl_tp_ambiguous_tp`).
-5. Execution costs (commission_per_unit, spread_bps, slippage_bps) are deducted from Net P&L.
-6. Simulated trades are stored exclusively in `simulated_trades` and never mixed with real trades.
+1. Immutable dataset snapshots are frozen at session start.
+2. Only candles at index <= current_bar_index are visible to the user & chart.
+3. Market orders fill on the current bar's close adjusted by half-spread + slippage.
+4. Pending Limit / Stop orders are evaluated strictly on future bars when advancing.
+5. Gap-aware Stop-Loss execution:
+   - Long SL: if bar opens at or below stop_loss, fill at bar.open (worst-case gap!).
+   - Short SL: if bar opens at or above stop_loss, fill at bar.open (worst-case gap!).
+6. Ambiguous same-bar SL/TP rule:
+   - Default `conservative_sl_first`: Stop-Loss fills first (`sl_tp_ambiguous_sl`).
+   - Optional `tp_first`: Take-Profit fills first (`sl_tp_ambiguous_tp`).
+7. Margin / buying power check validates notional / leverage against available balance.
+8. Contract multipliers scale notional, P&L, and margin accurately for futures/options/FX.
+9. Simulated trades live exclusively in `simulated_trades` (never mixed with real trades).
 """
 from __future__ import annotations
 
@@ -21,6 +25,17 @@ import random
 from typing import Optional
 
 from app.services.math_engine import ZERO, q4, to_decimal
+
+DEFAULT_MULTIPLIERS: dict[str, Decimal] = {
+    "stocks": Decimal("1"),
+    "crypto": Decimal("1"),
+    "cfd": Decimal("1"),
+    "indian_equity": Decimal("1"),
+    "futures": Decimal("50"),
+    "options": Decimal("100"),
+    "forex": Decimal("10000"),
+    "indian_fno": Decimal("25"),
+}
 
 
 def _d8(v: Decimal) -> Decimal:
@@ -46,7 +61,6 @@ def generate_synthetic_candles(
     price = base_price
     for i in range(count):
         ts = start_dt + timedelta(minutes=tf_minutes * i)
-        # Gentle regime wave + random walk
         drift = sin(i / 18.0) * vol_scale * 0.35
         ret = rng.gauss(drift, vol_scale)
         open_p = price
@@ -74,12 +88,25 @@ def apply_fill_friction(
     spread_bps: Decimal,
     slippage_bps: Decimal,
 ) -> tuple[Decimal, Decimal]:
-    """Return (filled_price, slippage_spread_cost_per_unit)."""
     bps_total = (to_decimal(spread_bps) / Decimal("2") + to_decimal(slippage_bps)) / Decimal("10000")
     cost_per_unit = reference_price * bps_total
     if side.lower() == "buy":
         return _d8(reference_price + cost_per_unit), cost_per_unit
     return _d8(max(Decimal("0.00000001"), reference_price - cost_per_unit)), cost_per_unit
+
+
+def check_margin_available(
+    available_balance: Decimal,
+    price: Decimal,
+    quantity: Decimal,
+    multiplier: Decimal = Decimal("1"),
+    leverage: Decimal = Decimal("10"),
+) -> tuple[bool, Decimal]:
+    """Check whether required margin <= available_balance."""
+    lev = max(Decimal("1"), to_decimal(leverage, Decimal("10")))
+    notional = to_decimal(price) * to_decimal(quantity) * to_decimal(multiplier, Decimal("1"))
+    required_margin = q4(notional / lev)
+    return required_margin <= to_decimal(available_balance), required_margin
 
 
 def evaluate_sl_tp_on_bar(
@@ -89,8 +116,17 @@ def evaluate_sl_tp_on_bar(
     bar_high: Decimal,
     bar_low: Decimal,
     fill_policy: str = "conservative_sl_first",
+    bar_open: Optional[Decimal] = None,
 ) -> tuple[Optional[Decimal], Optional[str]]:
-    """Determine if SL or TP triggers inside a single bar, handling ambiguity explicitly."""
+    """Determine if SL or TP triggers inside a single bar, with gap-aware SL fill
+    and explicit same-bar ambiguity resolution."""
+    # Gap-aware Stop-Loss check when bar_open is provided
+    if bar_open is not None and stop_loss is not None:
+        if direction == "long" and bar_open <= stop_loss:
+            return bar_open, "stop_loss_gap"
+        if direction == "short" and bar_open >= stop_loss:
+            return bar_open, "stop_loss_gap"
+
     if direction == "long":
         sl_hit = stop_loss is not None and bar_low <= stop_loss
         tp_hit = take_profit is not None and bar_high >= take_profit
@@ -118,7 +154,6 @@ def evaluate_pending_order_on_bar(
     bar_low: Decimal,
     bar_open: Decimal,
 ) -> Optional[Decimal]:
-    """Check if a limit or stop order triggers on a bar; return raw trigger fill price."""
     side = side.lower()
     ot = order_type.lower()
     if ot == "limit" and limit_price is not None:
@@ -142,17 +177,18 @@ def compute_simulated_pnl(
     commission_per_unit: Decimal,
     stop_loss: Optional[Decimal] = None,
     slippage_cost: Decimal = ZERO,
+    contract_multiplier: Decimal = Decimal("1"),
 ) -> dict[str, Optional[Decimal]]:
+    mult = to_decimal(contract_multiplier, Decimal("1"))
     if direction == "long":
-        gross = (exit_price - entry_price) * quantity
+        gross = (exit_price - entry_price) * quantity * mult
     else:
-        gross = (entry_price - exit_price) * quantity
-    # Entry + exit commission
+        gross = (entry_price - exit_price) * quantity * mult
     commission = commission_per_unit * quantity * Decimal("2")
     net = gross - commission
     r_mult: Optional[Decimal] = None
     if stop_loss is not None:
-        risk = abs(entry_price - stop_loss) * quantity
+        risk = abs(entry_price - stop_loss) * quantity * mult
         if risk > ZERO:
             r_mult = q4(net / risk)
     return {

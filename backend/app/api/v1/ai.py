@@ -13,9 +13,12 @@ from app.core.deps import get_current_user
 from app.models.entities import (
     AIConversation,
     AIMessage,
+    JournalEntry,
     Strategy,
+    Tag,
     Trade,
     TradeRuleResult,
+    TradeTag,
     TradingAccount,
     User,
 )
@@ -246,3 +249,132 @@ def get_performance_insights(
         })
 
     return {"snapshot": snap, "insights": insights}
+
+
+class AutoTagRuleCreate(BaseModel):
+    tag_name: str = Field(min_length=1, max_length=64)
+    field: str = Field(pattern="^(net_pnl|r_multiple|holding_duration_seconds|symbol|direction|asset_class)$")
+    operator: str = Field(pattern="^(>=|<=|>|<|==|contains)$")
+    value: str = Field(min_length=1, max_length=64)
+
+
+def _match_rule(t: Trade, rule: dict) -> bool:
+    field_name = rule.get("field")
+    op = rule.get("operator")
+    target = rule.get("value", "")
+    actual = getattr(t, str(field_name), None)
+    if actual is None:
+        return False
+    if field_name in ("net_pnl", "r_multiple", "holding_duration_seconds"):
+        try:
+            a, b = float(actual), float(target)
+        except (TypeError, ValueError):
+            return False
+        return (
+            (op == ">=" and a >= b) or (op == "<=" and a <= b)
+            or (op == ">" and a > b) or (op == "<" and a < b)
+            or (op == "==" and a == b)
+        )
+    s_act = str(actual).lower()
+    s_tgt = str(target).lower()
+    if op == "contains":
+        return s_tgt in s_act
+    return s_act == s_tgt
+
+
+@router.get("/auto-tag-rules")
+def list_auto_tag_rules(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    rows = (
+        db.query(JournalEntry)
+        .filter(JournalEntry.user_id == user.id, JournalEntry.entry_type == "auto_tag_rule")
+        .order_by(JournalEntry.created_at.desc())
+        .all()
+    )
+    return [{"id": r.id, "rule": r.checklist_json[0] if r.checklist_json else {}} for r in rows]
+
+
+@router.post("/auto-tag-rules", status_code=status.HTTP_201_CREATED)
+def create_auto_tag_rule(payload: AutoTagRuleCreate, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    entry = JournalEntry(
+        user_id=user.id,
+        entry_type="auto_tag_rule",
+        title=f"Auto-Tag: {payload.tag_name}",
+        checklist_json=[payload.model_dump()],
+    )
+    db.add(entry)
+    db.commit()
+    db.refresh(entry)
+    return {"id": entry.id, "rule": entry.checklist_json[0]}
+
+
+@router.delete("/auto-tag-rules/{rule_id}")
+def delete_auto_tag_rule(rule_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    row = (
+        db.query(JournalEntry)
+        .filter(JournalEntry.id == rule_id, JournalEntry.user_id == user.id, JournalEntry.entry_type == "auto_tag_rule")
+        .first()
+    )
+    if not row:
+        raise HTTPException(status_code=404, detail="Auto-tag rule not found.")
+    db.delete(row)
+    db.commit()
+    return {"ok": True}
+
+
+@router.post("/auto-tag-rules/apply")
+def apply_auto_tag_rules(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    rules_rows = (
+        db.query(JournalEntry)
+        .filter(JournalEntry.user_id == user.id, JournalEntry.entry_type == "auto_tag_rule")
+        .all()
+    )
+    rules = [r.checklist_json[0] for r in rules_rows if r.checklist_json]
+    if not rules:
+        return {"ok": True, "tagged": 0, "rules_evaluated": 0}
+    trades = db.query(Trade).filter(Trade.user_id == user.id).all()
+    tagged = 0
+    for rule in rules:
+        tag_name = str(rule["tag_name"]).strip()
+        tag = db.query(Tag).filter(Tag.user_id == user.id, Tag.name == tag_name).first()
+        if not tag:
+            tag = Tag(user_id=user.id, name=tag_name, category="auto", color="#6366F1")
+            db.add(tag)
+            db.flush()
+        for t in trades:
+            if _match_rule(t, rule):
+                exists = db.query(TradeTag).filter(TradeTag.trade_id == t.id, TradeTag.tag_id == tag.id).first()
+                if not exists:
+                    db.add(TradeTag(trade_id=t.id, tag_id=tag.id, assigned_by="auto_rule"))
+                    tagged += 1
+    db.commit()
+    return {"ok": True, "tagged": tagged, "rules_evaluated": len(rules)}
+
+
+@router.get("/pre-market-plan")
+def generate_pre_market_plan(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Generate a grounded pre-market checklist from the user's own playbooks & recent leaks."""
+    snap = _load_snapshot(db, user.id)
+    strategies = db.query(Strategy).filter(Strategy.user_id == user.id, Strategy.is_active.is_(True)).all()
+    items = [
+        {"section": "Risk Parameters", "item": f"Default risk cap: {float(user.preferences.default_risk_percent) if user.preferences else 1.0}% per trade"},
+    ]
+    if snap["strategies_ranked"]:
+        top = snap["strategies_ranked"][0]
+        items.append({
+            "section": "Primary Edge",
+            "item": f"Prioritize '{top['strategy']}' (historical net P&L ${top['net_pnl']:,.2f}, {top['win_rate']}% WR across {top['trades']} trades).",
+        })
+    if snap["top_mistakes"]:
+        m = snap["top_mistakes"][0]
+        items.append({
+            "section": "Behavioral Guardrail",
+            "item": f"Watch for '{m['mistake']}' (logged {m['count']}x, P&L impact ${m['net_pnl_impact']:,.2f}).",
+        })
+    for s in strategies[:3]:
+        for r in (s.rules or [])[:2]:
+            items.append({"section": f"Playbook: {s.name}", "item": r.title})
+    return {
+        "checklist": items,
+        "based_on_closed_trades": snap["closed_trades"],
+        "disclaimer": "Generated strictly from your own playbooks and historical records. Not financial advice.",
+    }

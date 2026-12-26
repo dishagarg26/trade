@@ -122,9 +122,12 @@ def test_reconstruct_scaling_and_partial_close_fifo():
     assert res.closed_qty == Decimal("10")
     assert res.open_qty == Decimal("10")
     assert res.entry_price == Decimal("101.00000000")
-    # FIFO matches first lot (10 @ 100 sold @ 106 -> gross 60) minus total comms 3 -> 57
+    # FIFO matches first lot (10 @ 100 sold @ 106 -> gross 60) minus proportional comms:
+    # 50% of entry comm ($2 * 0.5 = $1) + 100% of exit comm ($1) = $2 allocated -> net $58 ($1 unallocated)
     assert res.gross_pnl == Decimal("60.0000")
-    assert res.net_pnl == Decimal("57.0000")
+    assert res.allocated_commissions == Decimal("2.0000")
+    assert res.unallocated_costs == Decimal("1.0000")
+    assert res.net_pnl == Decimal("58.0000")
 
 
 def test_portfolio_metrics_edge_cases_and_cash_flows():

@@ -108,6 +108,21 @@ export default function AccountsPage() {
                   <ArrowUpCircle className="h-3.5 w-3.5 text-loss" /> Withdraw
                 </Button>
               </div>
+              <Button
+                size="sm"
+                variant="ghost"
+                className="w-full h-7 text-[11px]"
+                onClick={async () => {
+                  const r = await apiFetch(`/api/v1/accounts/${a.id}/reconcile`);
+                  toast({
+                    title: r.is_reconciled ? "Balance Reconciled" : "Discrepancy Found",
+                    description: `Expected ${formatCurrency(r.expected_balance, r.currency)} · Recorded ${formatCurrency(r.recorded_balance, r.currency)} (Δ ${formatCurrency(r.discrepancy, r.currency)})`,
+                    variant: r.is_reconciled ? "success" : "error",
+                  });
+                }}
+              >
+                Audit / Reconcile Balance
+              </Button>
             </CardContent>
           </Card>
         ))}
