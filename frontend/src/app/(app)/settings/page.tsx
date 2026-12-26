@@ -107,8 +107,8 @@ export default function SettingsPage() {
           <div className="rounded-lg border border-border p-2.5">
             <div className="text-[10px] text-muted">Storage</div>
             <div className="font-semibold mt-0.5">{integrations?.storage?.active_provider || "local"}</div>
-            <Badge variant={integrations?.storage?.is_permanent ? "profit" : "warn"} className="mt-1 text-[10px]">
-              {integrations?.storage?.is_permanent ? "Permanent" : "Local Fallback"}
+            <Badge variant={integrations?.storage?.is_permanent ? "profit" : integrations?.storage?.ephemeral_storage_blocked ? "loss" : "warn"} className="mt-1 text-[10px]">
+              {integrations?.storage?.is_permanent ? "Permanent" : integrations?.storage?.ephemeral_storage_blocked ? "Uploads Blocked" : "Local Fallback"}
             </Badge>
           </div>
           <div className="rounded-lg border border-border p-2.5">

@@ -752,8 +752,19 @@ async def upload_attachment(
     from app.services.storage_service import (
         build_user_storage_key,
         get_storage_backend,
+        is_ephemeral_storage_blocked,
         verify_file_signature,
     )
+
+    if is_ephemeral_storage_blocked():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=(
+                "Permanent file storage is not configured in this production environment. "
+                "Uploads to ephemeral /tmp disk are disabled. Configure BLOB_READ_WRITE_TOKEN "
+                "(Vercel Blob) or S3 credentials (S3_BUCKET, S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY)."
+            ),
+        )
 
     trade = db.query(Trade).filter(Trade.id == trade_id, Trade.user_id == user.id).first()
     if not trade:

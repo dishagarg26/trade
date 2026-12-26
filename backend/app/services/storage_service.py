@@ -318,13 +318,28 @@ def build_user_storage_key(user_id: str, trade_id: str, ext: str) -> str:
     return f"users/{user_id}/trades/{trade_id}/{uuid.uuid4().hex}{ext.lower()}"
 
 
+def is_ephemeral_storage_blocked() -> bool:
+    """Block silent writes to ephemeral /tmp disks in serverless production."""
+    on_serverless = bool(os.environ.get("VERCEL") or os.environ.get("AWS_LAMBDA_FUNCTION_NAME"))
+    backend = get_storage_backend()
+    return (
+        on_serverless
+        and settings.ENVIRONMENT == "production"
+        and backend.provider_name == "local"
+        and not settings.ALLOW_EPHEMERAL_STORAGE
+    )
+
+
 def storage_status() -> dict[str, Any]:
     backend = get_storage_backend()
     on_serverless = bool(os.environ.get("VERCEL") or os.environ.get("AWS_LAMBDA_FUNCTION_NAME"))
     is_permanent = backend.provider_name in ("s3", "vercel_blob")
+    blocked = is_ephemeral_storage_blocked()
     return {
         "active_provider": backend.provider_name,
         "is_permanent": is_permanent,
+        "uploads_enabled": is_permanent or not blocked,
+        "ephemeral_storage_blocked": blocked,
         "ephemeral_warning": on_serverless and not is_permanent,
         "s3_configured": bool(settings.S3_BUCKET and settings.S3_ACCESS_KEY_ID and settings.S3_SECRET_ACCESS_KEY),
         "vercel_blob_configured": bool(settings.BLOB_READ_WRITE_TOKEN),
@@ -332,4 +347,11 @@ def storage_status() -> dict[str, Any]:
             "vercel_blob": ["BLOB_READ_WRITE_TOKEN"],
             "s3": ["S3_BUCKET", "S3_REGION", "S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY", "S3_ENDPOINT_URL (optional)"],
         },
+        "message": (
+            "Permanent private object storage is active."
+            if is_permanent
+            else "Attachment uploads are disabled in serverless production until Vercel Blob (BLOB_READ_WRITE_TOKEN) or S3 credentials are configured."
+            if blocked
+            else "Local sandboxed storage active (development/testing only)."
+        ),
     }

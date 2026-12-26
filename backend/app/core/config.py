@@ -72,6 +72,8 @@ class Settings(BaseSettings):
 
     # Object Storage (optional: vercel_blob | s3 | local | auto)
     STORAGE_BACKEND: str = "auto"
+    ALLOW_EPHEMERAL_STORAGE: bool = False  # Refuse /tmp screenshot writes in serverless production unless explicitly overridden
+    AUTO_CREATE_SCHEMA: bool = False  # Production schema changes must flow through Alembic migrations
     BLOB_READ_WRITE_TOKEN: str = ""
     S3_ENDPOINT_URL: str = ""
     S3_BUCKET: str = ""

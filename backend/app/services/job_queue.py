@@ -8,7 +8,7 @@ Works reliably across both:
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable
+from typing import Any, Callable, Optional
 
 from sqlalchemy.orm import Session
 
@@ -64,10 +64,39 @@ def enqueue_job(
     return job
 
 
+def claim_job(db: Session, job_id: str) -> Optional[BackgroundJob]:
+    """Atomically claim a queued/retrying job so concurrent workers never double-execute."""
+    now = datetime.now(timezone.utc)
+    updated = (
+        db.query(BackgroundJob)
+        .filter(
+            BackgroundJob.id == job_id,
+            BackgroundJob.status.in_(["queued", "retrying"]),
+        )
+        .update(
+            {
+                BackgroundJob.status: "running",
+                BackgroundJob.started_at: now,
+                BackgroundJob.attempts: BackgroundJob.attempts + 1,
+                BackgroundJob.error_message: "",
+            },
+            synchronize_session=False,
+        )
+    )
+    db.commit()
+    if updated != 1:
+        return None
+    return db.query(BackgroundJob).filter(BackgroundJob.id == job_id).first()
+
+
 def execute_job(db: Session, job_id: str) -> BackgroundJob:
-    job = db.query(BackgroundJob).filter(BackgroundJob.id == job_id).first()
+    job = claim_job(db, job_id)
     if not job:
-        raise ValueError(f"Job {job_id} not found.")
+        existing = db.query(BackgroundJob).filter(BackgroundJob.id == job_id).first()
+        if not existing:
+            raise ValueError(f"Job {job_id} not found.")
+        return existing  # already running or terminal — skip duplicate execution
+
     handler = _HANDLERS.get(job.job_type)
     if not handler:
         job.status = "failed"
@@ -75,13 +104,6 @@ def execute_job(db: Session, job_id: str) -> BackgroundJob:
         job.completed_at = datetime.now(timezone.utc)
         db.commit()
         return job
-
-    now = datetime.now(timezone.utc)
-    job.status = "running"
-    job.started_at = now
-    job.attempts += 1
-    job.error_message = ""
-    db.commit()
 
     try:
         result = handler(db, job)

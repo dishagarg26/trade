@@ -405,3 +405,66 @@ def test_backtest_session_entitlement_limit():
         "name": "BT 6 Blocked", "symbol": "SPY", "timeframe": "1h", "data_source": "synthetic_demo",
     })
     assert res.status_code == 403
+
+
+def test_ephemeral_storage_blocked_in_serverless_production():
+    import os
+    from app.services.storage_service import is_ephemeral_storage_blocked, storage_status
+
+    h1, _ = _register_and_login("p9.ephem@example.com")
+    acct_id = _create_account(h1)
+    trade_id = _create_trade(h1, acct_id, "AMD")
+    settings = get_settings()
+    with patch.dict(os.environ, {"VERCEL": "1"}), patch.object(settings, "ENVIRONMENT", "production"), patch.object(
+        settings, "ALLOW_EPHEMERAL_STORAGE", False
+    ), patch.object(settings, "BLOB_READ_WRITE_TOKEN", ""), patch.object(settings, "S3_BUCKET", ""):
+        assert is_ephemeral_storage_blocked() is True
+        st = storage_status()
+        assert st["uploads_enabled"] is False
+        assert st["ephemeral_storage_blocked"] is True
+        png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRtest"
+        resp = client.post(
+            f"/api/v1/trades/{trade_id}/attachments",
+            headers=h1,
+            files={"file": ("setup.png", png_bytes, "image/png")},
+        )
+        assert resp.status_code == 503
+        assert "ephemeral" in resp.json()["detail"].lower()
+
+
+def test_background_job_concurrent_claim_and_retry_backoff():
+    from app.services.job_queue import claim_job, enqueue_job, execute_job
+
+    _, uid = _register_and_login("p9.concurrency@example.com")
+    db = SessionLocal()
+    try:
+        # 1. Atomic claim: only first worker wins
+        j = enqueue_job(db, uid, "import_reconcile", {}, max_attempts=2)
+        c1 = claim_job(db, j.id)
+        c2 = claim_job(db, j.id)
+        assert c1 is not None and c1.status == "running" and c1.attempts == 1
+        assert c2 is None  # second concurrent worker MUST NOT claim the running job
+
+        # 2. Failure retry backoff -> terminal 'failed' after max_attempts
+        j2 = enqueue_job(db, uid, "broker_sync", {"connection_id": "missing-conn"}, max_attempts=2)
+        r1 = execute_job(db, j2.id)
+        assert r1.status == "retrying" and r1.attempts == 1 and r1.next_run_at is not None
+        r2 = execute_job(db, j2.id)
+        assert r2.status == "failed" and r2.attempts == 2 and r2.completed_at is not None
+    finally:
+        db.close()
+
+
+def test_production_postgres_skips_auto_create_all():
+    import asyncio
+    from app.main import lifespan
+
+    settings = get_settings()
+    with patch.object(settings, "DATABASE_URL", "postgresql+psycopg2://user:pass@host/db"), patch.object(
+        settings, "ENVIRONMENT", "production"
+    ), patch.object(settings, "AUTO_CREATE_SCHEMA", False), patch("app.main.Base.metadata.create_all") as mock_create:
+        async def _run():
+            async with lifespan(app):
+                pass
+        asyncio.run(_run())
+        mock_create.assert_not_called()

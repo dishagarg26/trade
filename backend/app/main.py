@@ -42,7 +42,10 @@ settings = get_settings()
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     settings.ensure_upload_dir()
-    Base.metadata.create_all(bind=engine)
+    # Production PostgreSQL schema changes MUST be managed via Alembic migrations.
+    # Automatic create_all() is restricted to SQLite local dev/test or explicit opt-in.
+    if settings.is_sqlite or (settings.ENVIRONMENT != "production" and settings.AUTO_CREATE_SCHEMA):
+        Base.metadata.create_all(bind=engine)
     yield
 
 
