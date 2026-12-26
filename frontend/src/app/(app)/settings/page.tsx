@@ -2,7 +2,7 @@
 
 import React, { useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { Save, Sparkles, Trash2 } from "lucide-react";
+import { Save, Sparkles, Trash2, RefreshCw } from "lucide-react";
 import { apiFetch } from "@/lib/api";
 import { useAppStore } from "@/lib/store";
 import { Badge, Button, Card, CardContent, CardHeader, CardTitle, Input, Label, Select } from "@/components/ui/primitives";
@@ -19,6 +19,20 @@ export default function SettingsPage() {
     queryKey: ["audit-logs"],
     queryFn: () => apiFetch("/api/v1/users/audit-logs?limit=20"),
   });
+  const { data: integrations } = useQuery({
+    queryKey: ["system-integrations"],
+    queryFn: () => apiFetch("/api/v1/system/integrations"),
+  });
+  const { data: jobsData } = useQuery({
+    queryKey: ["background-jobs"],
+    queryFn: () => apiFetch("/api/v1/jobs?limit=10"),
+  });
+
+  const retryJob = async (id: string) => {
+    await apiFetch(`/api/v1/jobs/${id}/run`, { method: "POST" });
+    toast({ title: "Job executed" });
+    qc.invalidateQueries({ queryKey: ["background-jobs"] });
+  };
 
   const saveProfile = useMutation({
     mutationFn: async () => {
@@ -86,6 +100,79 @@ export default function SettingsPage() {
           </div>
         </CardContent>
       </Card>
+
+      <Card>
+        <CardHeader><CardTitle>Production Integrations Readiness</CardTitle></CardHeader>
+        <CardContent className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 text-xs">
+          <div className="rounded-lg border border-border p-2.5">
+            <div className="text-[10px] text-muted">Storage</div>
+            <div className="font-semibold mt-0.5">{integrations?.storage?.active_provider || "local"}</div>
+            <Badge variant={integrations?.storage?.is_permanent ? "profit" : integrations?.storage?.ephemeral_storage_blocked ? "loss" : "warn"} className="mt-1 text-[10px]">
+              {integrations?.storage?.is_permanent ? "Permanent" : integrations?.storage?.ephemeral_storage_blocked ? "Uploads Blocked" : "Local Fallback"}
+            </Badge>
+          </div>
+          <div className="rounded-lg border border-border p-2.5">
+            <div className="text-[10px] text-muted">Cache / Queue</div>
+            <div className="font-semibold mt-0.5 capitalize">{integrations?.cache?.mode || "memory"}</div>
+            <Badge variant={integrations?.cache?.redis_connected ? "profit" : "warn"} className="mt-1 text-[10px]">
+              {integrations?.cache?.redis_connected ? "Redis Live" : "In-Memory"}
+            </Badge>
+          </div>
+          <div className="rounded-lg border border-border p-2.5">
+            <div className="text-[10px] text-muted">Stripe Billing</div>
+            <div className="font-semibold mt-0.5">{integrations?.billing?.mode || "unconfigured"}</div>
+            <Badge variant={integrations?.billing?.configured ? "profit" : "warn"} className="mt-1 text-[10px]">
+              {integrations?.billing?.configured ? "Connected" : "Needs Keys"}
+            </Badge>
+          </div>
+          <div className="rounded-lg border border-border p-2.5">
+            <div className="text-[10px] text-muted">LLM Provider</div>
+            <div className="font-semibold mt-0.5 truncate">{integrations?.llm?.provider || "statistical"}</div>
+            <Badge variant={integrations?.llm?.configured ? "profit" : "warn"} className="mt-1 text-[10px]">
+              {integrations?.llm?.configured ? "Live LLM" : "Grounded Stats"}
+            </Badge>
+          </div>
+          <div className="rounded-lg border border-border p-2.5">
+            <div className="text-[10px] text-muted">Market Data</div>
+            <div className="font-semibold mt-0.5">Binance + Keys</div>
+            <Badge variant="profit" className="mt-1 text-[10px]">Crypto Ready</Badge>
+          </div>
+        </CardContent>
+      </Card>
+
+      {(jobsData?.items || []).length > 0 && (
+        <Card className="overflow-hidden">
+          <CardHeader><CardTitle>Background Jobs Monitor</CardTitle></CardHeader>
+          <table className="w-full text-xs">
+            <thead className="bg-elevated/50 text-muted">
+              <tr>
+                <th className="text-left px-4 py-2">Type</th>
+                <th className="text-left px-3 py-2">Status</th>
+                <th className="text-right px-3 py-2">Attempts</th>
+                <th className="text-right px-4 py-2">Action</th>
+              </tr>
+            </thead>
+            <tbody>
+              {jobsData.items.map((j: any) => (
+                <tr key={j.id} className="border-t border-border/50 text-[11px]">
+                  <td className="px-4 py-2 font-mono">{j.job_type}</td>
+                  <td className="px-3 py-2">
+                    <Badge variant={j.status === "succeeded" ? "profit" : j.status === "failed" ? "loss" : "warn"}>{j.status}</Badge>
+                  </td>
+                  <td className="px-3 py-2 text-right font-mono">{j.attempts}/{j.max_attempts}</td>
+                  <td className="px-4 py-2 text-right">
+                    {j.status !== "succeeded" && (
+                      <Button size="sm" variant="outline" onClick={() => retryJob(j.id)}>
+                        <RefreshCw className="h-3 w-3" /> Run
+                      </Button>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </Card>
+      )}
 
       <Card className="overflow-hidden">
         <CardHeader><CardTitle>Security Audit Log</CardTitle></CardHeader>

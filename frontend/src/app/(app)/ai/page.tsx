@@ -4,8 +4,10 @@ import React, { useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { Send, Sparkles, ShieldCheck } from "lucide-react";
+import Link from "next/link";
+import { Send, Sparkles, ShieldCheck, FileText } from "lucide-react";
 import { apiFetch } from "@/lib/api";
+import { useAppStore } from "@/lib/store";
 import { Badge, Button, Card, Input } from "@/components/ui/primitives";
 import { cn } from "@/lib/utils";
 
@@ -21,8 +23,20 @@ const PROMPTS = [
 
 export default function AIAssistantPage() {
   const qc = useQueryClient();
+  const toast = useAppStore((s) => s.toast);
   const [convId, setConvId] = useState<string | null>(null);
   const [input, setInput] = useState("");
+
+  const genReviewMut = useMutation({
+    mutationFn: (period: "daily" | "weekly" | "monthly") =>
+      apiFetch("/api/v1/ai/review/generate", {
+        method: "POST",
+        body: JSON.stringify({ period, save_to_journal: true }),
+      }),
+    onSuccess: (res: any) => {
+      toast({ title: `${res.period.toUpperCase()} Review Saved`, description: "Added to your Daily Journal / Notebook from verified DB records." });
+    },
+  });
 
   const { data: status } = useQuery({
     queryKey: ["ai-status"],
@@ -63,9 +77,14 @@ export default function AIAssistantPage() {
           </h1>
           <p className="text-xs text-muted">Strictly grounded in your real database records and verified calculations.</p>
         </div>
-        <Badge variant="accent">
-          <ShieldCheck className="h-3 w-3" /> {status?.llm_configured ? `LLM: ${status.provider}` : "Verified Statistical Engine"}
-        </Badge>
+        <div className="flex items-center gap-2 flex-wrap">
+          <Button size="sm" variant="outline" onClick={() => genReviewMut.mutate("weekly")} disabled={genReviewMut.isPending}>
+            <FileText className="h-3.5 w-3.5" /> Save Weekly Review
+          </Button>
+          <Badge variant="accent">
+            <ShieldCheck className="h-3 w-3" /> {status?.llm_configured ? `LLM: ${status.provider}` : "Verified Statistical Engine"}
+          </Badge>
+        </div>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-4 gap-4 min-h-[580px]">
@@ -125,9 +144,24 @@ export default function AIAssistantPage() {
                       <>
                         <ReactMarkdown remarkPlugins={[remarkGfm]}>{m.content}</ReactMarkdown>
                         {m.evidence?.closed_trades !== undefined && (
-                          <div className="mt-2 pt-1.5 border-t border-border/60 text-[10px] text-muted flex gap-3 flex-wrap">
-                            <span>Verified: {m.evidence.closed_trades} closed trades</span>
-                            <span>Engine: {m.llm_used}</span>
+                          <div className="mt-2 pt-1.5 border-t border-border/60 text-[10px] text-muted space-y-1.5">
+                            <div className="flex gap-3 flex-wrap">
+                              <span>Verified: {m.evidence.closed_trades} closed trades</span>
+                              <span>Engine: {m.llm_used}</span>
+                            </div>
+                            {Array.isArray(m.evidence.evidence_trades) && m.evidence.evidence_trades.length > 0 && (
+                              <div className="flex flex-wrap gap-1.5">
+                                {m.evidence.evidence_trades.map((et: any) => (
+                                  <Link
+                                    key={et.id}
+                                    href={`/trades/${et.id}`}
+                                    className="rounded border border-border bg-canvas px-1.5 py-0.5 hover:border-accent hover:text-accent font-mono"
+                                  >
+                                    {et.symbol} {et.direction === "long" ? "L" : "S"} ${Number(et.net_pnl).toFixed(0)}
+                                  </Link>
+                                ))}
+                              </div>
+                            )}
                           </div>
                         )}
                       </>

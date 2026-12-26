@@ -185,6 +185,57 @@ def get_providers(user: User = Depends(get_current_user)):
     return list_market_data_providers()
 
 
+@router.get("/symbols/search")
+def search_market_symbols(
+    q: str = Query(default="", max_length=64),
+    asset_class: Optional[str] = None,
+    exchange: Optional[str] = None,
+    limit: int = Query(default=20, ge=1, le=50),
+    user: User = Depends(get_current_user),
+):
+    from app.services.market_data import search_symbols
+
+    return {
+        "query": q,
+        "results": search_symbols(query=q, asset_class=asset_class, exchange=exchange, limit=limit),
+    }
+
+
+class SmartFetchRequest(BaseModel):
+    symbol: str = Field(min_length=1, max_length=40)
+    asset_class: str = "crypto"
+    timeframe: str = Field(default="1h", pattern="^(1m|5m|15m|1h|4h|1d)$")
+    preferred_provider: Optional[str] = None
+    start_date: Optional[datetime] = None
+    end_date: Optional[datetime] = None
+    limit: int = Field(default=200, ge=10, le=1000)
+
+
+@router.post("/candles/fetch-smart")
+def fetch_candles_smart(
+    payload: SmartFetchRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Fetch candles with Redis/memory caching, rate limiting, and real-only fallback chain."""
+    from app.services.market_data import fetch_and_cache_candles
+
+    try:
+        return fetch_and_cache_candles(
+            db=db,
+            user_id=user.id,
+            symbol=payload.symbol,
+            timeframe=payload.timeframe,
+            asset_class=payload.asset_class,
+            preferred_provider=payload.preferred_provider,
+            start_dt=payload.start_date,
+            end_dt=payload.end_date,
+            limit=payload.limit,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+
+
 @router.post("/candles/fetch")
 def fetch_real_candles(
     payload: FetchMarketDataRequest,

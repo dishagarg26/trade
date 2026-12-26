@@ -18,10 +18,12 @@ from app.api.v1 import (
     dashboard,
     goals,
     imports,
+    jobs,
     notebook,
     psychology,
     replay,
     reports,
+    sharing,
     strategies,
     subscriptions,
     tags,
@@ -40,7 +42,10 @@ settings = get_settings()
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     settings.ensure_upload_dir()
-    Base.metadata.create_all(bind=engine)
+    # Production PostgreSQL schema changes MUST be managed via Alembic migrations.
+    # Automatic create_all() is restricted to SQLite local dev/test or explicit opt-in.
+    if settings.is_sqlite or (settings.ENVIRONMENT != "production" and settings.AUTO_CREATE_SCHEMA):
+        Base.metadata.create_all(bind=engine)
     yield
 
 
@@ -100,6 +105,8 @@ app.include_router(ai.router, prefix=API_PREFIX)
 app.include_router(psychology.router, prefix=API_PREFIX)
 app.include_router(goals.router, prefix=API_PREFIX)
 app.include_router(subscriptions.router, prefix=API_PREFIX)
+app.include_router(jobs.router, prefix=API_PREFIX)
+app.include_router(sharing.router, prefix=API_PREFIX)
 app.include_router(ws.router)
 
 

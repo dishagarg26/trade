@@ -289,6 +289,9 @@ def list_sessions(user: User = Depends(get_current_user), db: Session = Depends(
 
 @router.post("/sessions", status_code=status.HTTP_201_CREATED)
 def create_session(payload: SessionCreate, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    from app.core.entitlements import enforce_backtest_limit
+
+    enforce_backtest_limit(db, user)
     sym = payload.symbol.upper().strip()
     eff_source = f"csv_upload:{user.id[:8]}" if payload.data_source == "csv_upload" else payload.data_source
     candles = ensure_candles(

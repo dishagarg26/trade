@@ -1,6 +1,7 @@
 """AI Trading Assistant, Performance Insights & Automated Reviews API."""
 from __future__ import annotations
 
+from datetime import timezone
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -22,7 +23,12 @@ from app.models.entities import (
     TradingAccount,
     User,
 )
-from app.services.ai_service import build_verified_analytics_snapshot, generate_ai_response
+from app.services.ai_service import (
+    build_verified_analytics_snapshot,
+    extract_query_filters,
+    generate_ai_response,
+    generate_report_markdown,
+)
 from app.services.math_engine import to_decimal
 
 router = APIRouter(prefix="/ai", tags=["AI Trading Assistant"])
@@ -145,8 +151,41 @@ async def chat_with_assistant(payload: ChatRequest, user: User = Depends(get_cur
         db.flush()
 
     snapshot = _load_snapshot(db, user.id, payload.account_id)
+    user_trades_q = db.query(Trade).filter(Trade.user_id == user.id)
+    if payload.account_id:
+        user_trades_q = user_trades_q.filter(Trade.account_id == payload.account_id)
+    all_user_trades = user_trades_q.order_by(Trade.entry_time.desc()).limit(250).all()
+    available_syms = list({t.symbol for t in all_user_trades})
+    parsed_filters = extract_query_filters(payload.message, available_syms)
+
+    # Filter matching trade-level evidence rows (strictly owned by user, redacted of account numbers)
+    matched = []
+    for t in all_user_trades:
+        if parsed_filters.get("direction") and t.direction != parsed_filters["direction"]:
+            continue
+        if parsed_filters.get("symbol") and t.symbol.upper() != parsed_filters["symbol"]:
+            continue
+        if parsed_filters.get("start_dt"):
+            et = t.entry_time.replace(tzinfo=timezone.utc) if t.entry_time and not t.entry_time.tzinfo else t.entry_time
+            if et and et < parsed_filters["start_dt"]:
+                continue
+        matched.append(t)
+    evidence_trades = [
+        {
+            "id": t.id,
+            "symbol": t.symbol,
+            "direction": t.direction,
+            "status": t.status,
+            "entry_time": t.entry_time.isoformat() if t.entry_time else None,
+            "net_pnl": float(t.net_pnl),
+            "r_multiple": float(t.r_multiple) if t.r_multiple is not None else None,
+        }
+        for t in matched[:8]
+    ]
+    enriched_snapshot = {**snapshot, "recent_evidence_trades": evidence_trades}
+
     db.add(AIMessage(conversation_id=conv.id, role="user", content=payload.message))
-    reply_md, engine_used = await generate_ai_response(payload.message, snapshot)
+    reply_md, engine_used = await generate_ai_response(payload.message, enriched_snapshot)
     assistant_msg = AIMessage(
         conversation_id=conv.id,
         role="assistant",
@@ -157,6 +196,8 @@ async def chat_with_assistant(payload: ChatRequest, user: User = Depends(get_cur
             "win_rate": snapshot["win_rate"],
             "profit_factor": snapshot["profit_factor"],
             "sample_trade_ids": snapshot["sample_trade_ids"],
+            "evidence_trades": evidence_trades,
+            "applied_filters": {k: (v.isoformat() if hasattr(v, "isoformat") else v) for k, v in parsed_filters.items()},
         },
         llm_used=engine_used,
     )
@@ -173,6 +214,63 @@ async def chat_with_assistant(payload: ChatRequest, user: User = Depends(get_cur
             "llm_used": engine_used,
             "created_at": assistant_msg.created_at.isoformat(),
         },
+    }
+
+
+class ReviewGenerateRequest(BaseModel):
+    period: str = Field(default="weekly", pattern="^(daily|weekly|monthly)$")
+    account_id: Optional[str] = None
+    save_to_journal: bool = True
+
+
+@router.post("/review/generate")
+def generate_review(
+    payload: ReviewGenerateRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    from datetime import datetime, timezone as _tz
+
+    snap = _load_snapshot(db, user.id, payload.account_id)
+    jrows = (
+        db.query(JournalEntry)
+        .filter(JournalEntry.user_id == user.id, JournalEntry.entry_type.in_(["daily", "note", "pre_market"]))
+        .order_by(JournalEntry.created_at.desc())
+        .limit(6)
+        .all()
+    )
+    journal_notes = [
+        {
+            "date": j.entry_date.isoformat() if j.entry_date else None,
+            "mood": j.mood,
+            "lessons_learned": j.lessons_learned,
+            "content": j.content,
+        }
+        for j in jrows
+    ]
+    md = generate_report_markdown(period=payload.period, snapshot=snap, journal_notes=journal_notes)
+    entry_id = None
+    if payload.save_to_journal:
+        entry = JournalEntry(
+            user_id=user.id,
+            account_id=payload.account_id,
+            entry_type=payload.period,
+            entry_date=datetime.now(_tz.utc).date(),
+            title=f"{payload.period.title()} AI Review ({datetime.now(_tz.utc).strftime('%Y-%m-%d')})",
+            content=md,
+            tags_json=["ai_review", payload.period],
+        )
+        db.add(entry)
+        db.commit()
+        db.refresh(entry)
+        entry_id = entry.id
+    return {
+        "period": payload.period,
+        "journal_entry_id": entry_id,
+        "markdown": md,
+        "closed_trades": snap["closed_trades"],
+        "net_pnl": snap["net_pnl"],
+        "disclaimer": "Strictly grounded in verified DB records and journal entries. Not financial advice.",
     }
 
 

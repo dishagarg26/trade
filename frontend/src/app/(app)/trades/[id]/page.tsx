@@ -129,8 +129,18 @@ export default function TradeDetailPage() {
     if (!file) return;
     const fd = new FormData();
     fd.append("file", file);
-    await apiFetch(`/api/v1/trades/${id}/attachments`, { method: "POST", body: fd });
-    toast({ title: "Screenshot uploaded" });
+    try {
+      await apiFetch(`/api/v1/trades/${id}/attachments`, { method: "POST", body: fd });
+      toast({ title: "Screenshot uploaded" });
+      qc.invalidateQueries({ queryKey: ["trade", id] });
+    } catch (err: any) {
+      toast({ title: "Upload failed", description: err.message, variant: "error" });
+    }
+  };
+
+  const deleteAttachment = async (attId: string) => {
+    await apiFetch(`/api/v1/trades/${id}/attachments/${attId}`, { method: "DELETE" });
+    toast({ title: "Attachment deleted" });
     qc.invalidateQueries({ queryKey: ["trade", id] });
   };
 
@@ -365,16 +375,27 @@ export default function TradeDetailPage() {
                 <p className="text-muted">No screenshots attached yet.</p>
               ) : (
                 trade.attachments.map((att: any) => (
-                  <a
+                  <div
                     key={att.id}
-                    href={`${API_BASE}${att.url}`}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="flex items-center justify-between rounded-lg border border-border p-2 hover:border-accent/50"
+                    className="flex items-center justify-between gap-2 rounded-lg border border-border p-2 hover:border-accent/50"
                   >
-                    <span className="truncate">{att.filename}</span>
-                    <span className="text-[10px] text-muted">{Math.round(att.size_bytes / 1024)} KB</span>
-                  </a>
+                    <a
+                      href={`${API_BASE}${att.url}`}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="truncate flex-1 hover:text-accent"
+                    >
+                      {att.filename}
+                    </a>
+                    <span className="text-[10px] text-muted shrink-0">{Math.round(att.size_bytes / 1024)} KB</span>
+                    <button
+                      onClick={() => deleteAttachment(att.id)}
+                      aria-label="Delete attachment"
+                      className="text-muted hover:text-loss p-0.5"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
                 ))
               )}
             </CardContent>

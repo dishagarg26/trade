@@ -3,11 +3,11 @@
 import React, { useEffect, useState, Suspense } from "react";
 import { useSearchParams } from "next/navigation";
 import { useQuery } from "@tanstack/react-query";
-import { Play, Pause, RotateCcw, StepForward, Upload } from "lucide-react";
+import { Play, Pause, RotateCcw, StepForward, Upload, Search } from "lucide-react";
 import { apiFetch } from "@/lib/api";
 import { useAppStore } from "@/lib/store";
 import { CandlestickChart } from "@/components/charts/CandlestickChart";
-import { Badge, Button, Card, CardContent, CardHeader, CardTitle, Select } from "@/components/ui/primitives";
+import { Badge, Button, Card, CardContent, CardHeader, CardTitle, Input, Select } from "@/components/ui/primitives";
 
 function ReplayInner() {
   const sp = useSearchParams();
@@ -18,6 +18,34 @@ function ReplayInner() {
   const [speedMs, setSpeedMs] = useState(500);
   const [barIdx, setBarIdx] = useState(40);
   const [activeIndicators, setActiveIndicators] = useState<string[]>(["ema", "vwap"]);
+  const [symbolQuery, setSymbolQuery] = useState("");
+  const [searchResults, setSearchResults] = useState<any[]>([]);
+
+  const runSymbolSearch = async () => {
+    try {
+      const res = await apiFetch(`/api/v1/replay/symbols/search?q=${encodeURIComponent(symbolQuery)}`);
+      setSearchResults(res.results || []);
+    } catch (err: any) {
+      toast({ title: "Symbol search failed", description: err.message, variant: "error" });
+    }
+  };
+
+  const fetchRealMarketData = async (symbol: string, assetClass: string, provider?: string) => {
+    try {
+      const res = await apiFetch("/api/v1/replay/candles/fetch-smart", {
+        method: "POST",
+        body: JSON.stringify({ symbol, asset_class: assetClass, timeframe, preferred_provider: provider, limit: 120 }),
+      });
+      toast({
+        title: `Loaded ${res.candles.length} candles (${res.provider_used})`,
+        description: res.is_synthetic ? "Synthetic data" : `Real market data · cached: ${res.cached} · gaps: ${res.gaps.length}`,
+        variant: "success",
+      });
+      setSearchResults([]);
+    } catch (err: any) {
+      toast({ title: "Market data unavailable", description: err.message, variant: "error" });
+    }
+  };
 
   const { data: tradesResp } = useQuery({
     queryKey: ["trades-for-replay"],
@@ -111,7 +139,34 @@ function ReplayInner() {
       </div>
 
       {/* Selector & Controls */}
-      <Card className="p-3 flex flex-wrap items-center gap-3">
+      <Card className="p-3 space-y-2.5">
+        <div className="flex items-center gap-2 flex-wrap">
+          <div className="flex items-center gap-1.5">
+            <Input
+              value={symbolQuery}
+              onChange={(e) => setSymbolQuery(e.target.value)}
+              placeholder="Search symbol (e.g. BTCUSDT, NVDA)"
+              className="w-56 h-8 text-xs"
+            />
+            <Button size="sm" variant="outline" onClick={runSymbolSearch}>
+              <Search className="h-3.5 w-3.5" /> Search
+            </Button>
+          </div>
+          {searchResults.length > 0 && (
+            <div className="flex flex-wrap gap-1.5">
+              {searchResults.slice(0, 6).map((s: any) => (
+                <button
+                  key={`${s.symbol}-${s.exchange}`}
+                  onClick={() => fetchRealMarketData(s.symbol, s.asset_class, s.provider)}
+                  className="rounded border border-border bg-canvas px-2 py-1 text-[10px] hover:border-accent hover:text-accent"
+                >
+                  {s.symbol} <span className="text-muted">({s.exchange})</span>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+        <div className="flex flex-wrap items-center gap-3">
         <Select value={tradeId} onChange={(e) => setTradeId(e.target.value)} className="w-64 h-8 text-xs">
           {trades.map((t: any) => (
             <option key={t.id} value={t.id}>
@@ -149,6 +204,7 @@ function ReplayInner() {
               {ind}
             </button>
           ))}
+        </div>
         </div>
       </Card>
 

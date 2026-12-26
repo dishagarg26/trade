@@ -749,6 +749,23 @@ async def upload_attachment(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    from app.services.storage_service import (
+        build_user_storage_key,
+        get_storage_backend,
+        is_ephemeral_storage_blocked,
+        verify_file_signature,
+    )
+
+    if is_ephemeral_storage_blocked():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=(
+                "Permanent file storage is not configured in this production environment. "
+                "Uploads to ephemeral /tmp disk are disabled. Configure BLOB_READ_WRITE_TOKEN "
+                "(Vercel Blob) or S3 credentials (S3_BUCKET, S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY)."
+            ),
+        )
+
     trade = db.query(Trade).filter(Trade.id == trade_id, Trade.user_id == user.id).first()
     if not trade:
         raise HTTPException(status_code=404, detail="Trade not found.")
@@ -757,25 +774,35 @@ async def upload_attachment(
     if ext not in ALLOWED_ATTACHMENT_EXTS:
         raise HTTPException(status_code=400, detail=f"Unsupported file type '{ext}'. Allowed: images and PDF.")
     content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
     max_bytes = settings.MAX_UPLOAD_MB * 1024 * 1024
     if len(content) > max_bytes:
         raise HTTPException(status_code=400, detail=f"File exceeds {settings.MAX_UPLOAD_MB} MB limit.")
-    upload_dir = settings.ensure_upload_dir() / user.id
-    upload_dir.mkdir(parents=True, exist_ok=True)
-    stored_name = f"{uuid.uuid4().hex}{ext}"
-    stored_path = upload_dir / stored_name
-    stored_path.write_bytes(content)
+    if not verify_file_signature(content, ext):
+        raise HTTPException(status_code=400, detail=f"File contents do not match declared type '{ext}'.")
+
+    storage = get_storage_backend()
+    storage_key = build_user_storage_key(user.id, trade.id, ext)
+    content_type = file.content_type or "application/octet-stream"
+    try:
+        stored_ref = storage.put_bytes(storage_key, content, content_type)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Object storage upload failed: {exc}")
 
     att = TradeAttachment(
         user_id=user.id,
         trade_id=trade.id,
         filename=orig_name,
-        stored_path=str(stored_path),
-        content_type=file.content_type or "application/octet-stream",
+        stored_path=stored_ref,
+        storage_provider=storage.provider_name,
+        storage_key=storage_key,
+        content_type=content_type,
         size_bytes=len(content),
         caption=caption,
     )
     db.add(att)
+    log_audit(db, user.id, "attachment.upload", "trade_attachment", trade.id, {"provider": storage.provider_name, "bytes": len(content)})
     db.commit()
     db.refresh(att)
     return {
@@ -784,6 +811,7 @@ async def upload_attachment(
         "content_type": att.content_type,
         "size_bytes": att.size_bytes,
         "caption": att.caption,
+        "storage_provider": att.storage_provider,
         "url": f"/api/v1/trades/{trade.id}/attachments/{att.id}/download",
     }
 
@@ -795,11 +823,54 @@ def download_attachment(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    from fastapi.responses import Response
+    from app.services.storage_service import get_storage_backend_by_name
+
     att = (
         db.query(TradeAttachment)
         .filter(TradeAttachment.id == att_id, TradeAttachment.trade_id == trade_id, TradeAttachment.user_id == user.id)
         .first()
     )
-    if not att or not Path(att.stored_path).exists():
+    if not att:
         raise HTTPException(status_code=404, detail="Attachment not found.")
-    return FileResponse(att.stored_path, media_type=att.content_type, filename=att.filename)
+    storage = get_storage_backend_by_name(att.storage_provider or "local")
+    try:
+        data = storage.get_bytes(att.stored_path)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Attachment object not found in storage.")
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Failed to retrieve attachment: {exc}")
+    safe_name = Path(att.filename).name.replace('"', "")
+    return Response(
+        content=data,
+        media_type=att.content_type,
+        headers={
+            "Content-Disposition": f'inline; filename="{safe_name}"',
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@router.delete("/{trade_id}/attachments/{att_id}")
+def delete_attachment(
+    trade_id: str,
+    att_id: str,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    from app.services.storage_service import get_storage_backend_by_name
+
+    att = (
+        db.query(TradeAttachment)
+        .filter(TradeAttachment.id == att_id, TradeAttachment.trade_id == trade_id, TradeAttachment.user_id == user.id)
+        .first()
+    )
+    if not att:
+        raise HTTPException(status_code=404, detail="Attachment not found.")
+    storage = get_storage_backend_by_name(att.storage_provider or "local")
+    deleted_remote = storage.delete(att.stored_path)
+    db.delete(att)
+    log_audit(db, user.id, "attachment.delete", "trade_attachment", att_id, {"provider": att.storage_provider, "remote_deleted": deleted_remote})
+    db.commit()
+    return {"ok": True, "deleted_from_storage": deleted_remote}
