@@ -68,6 +68,29 @@ class Settings(BaseSettings):
     # Market data providers (optional)
     ALPHA_VANTAGE_API_KEY: str = ""
     POLYGON_API_KEY: str = ""
+    MARKET_DATA_CACHE_TTL_SECONDS: int = 300
+
+    # Object Storage (optional: vercel_blob | s3 | local | auto)
+    STORAGE_BACKEND: str = "auto"
+    BLOB_READ_WRITE_TOKEN: str = ""
+    S3_ENDPOINT_URL: str = ""
+    S3_BUCKET: str = ""
+    S3_REGION: str = "us-east-1"
+    S3_ACCESS_KEY_ID: str = ""
+    S3_SECRET_ACCESS_KEY: str = ""
+    S3_PREFIX: str = "edgeledger/"
+
+    # Background jobs
+    JOB_MAX_RETRIES: int = 3
+    CRON_SECRET: str = ""
+
+    # Stripe billing (test or live mode; optional)
+    STRIPE_SECRET_KEY: str = ""
+    STRIPE_WEBHOOK_SECRET: str = ""
+    STRIPE_PRICE_PRO_MONTHLY: str = ""
+    STRIPE_PRICE_PRO_YEARLY: str = ""
+    STRIPE_PRICE_INSTITUTIONAL_MONTHLY: str = ""
+    STRIPE_PRICE_INSTITUTIONAL_YEARLY: str = ""
 
     # Rate limit
     RATE_LIMIT_PER_MINUTE: int = 180

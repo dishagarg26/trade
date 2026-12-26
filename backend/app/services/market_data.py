@@ -338,3 +338,238 @@ def get_market_data_provider(code: str) -> MarketDataProvider:
     if not p:
         raise ValueError(f"Unsupported market data provider: {code}")
     return p
+
+
+# Reference instrument catalog for instant search (metadata only — NEVER fabricated prices)
+REFERENCE_SYMBOLS: list[dict[str, str]] = [
+    {"symbol": "BTCUSDT", "name": "Bitcoin / Tether", "exchange": "BINANCE", "asset_class": "crypto", "provider": "binance_public"},
+    {"symbol": "ETHUSDT", "name": "Ethereum / Tether", "exchange": "BINANCE", "asset_class": "crypto", "provider": "binance_public"},
+    {"symbol": "SOLUSDT", "name": "Solana / Tether", "exchange": "BINANCE", "asset_class": "crypto", "provider": "binance_public"},
+    {"symbol": "BNBUSDT", "name": "BNB / Tether", "exchange": "BINANCE", "asset_class": "crypto", "provider": "binance_public"},
+    {"symbol": "XRPUSDT", "name": "XRP / Tether", "exchange": "BINANCE", "asset_class": "crypto", "provider": "binance_public"},
+    {"symbol": "AAPL", "name": "Apple Inc.", "exchange": "NASDAQ", "asset_class": "stocks", "provider": "polygon"},
+    {"symbol": "MSFT", "name": "Microsoft Corp.", "exchange": "NASDAQ", "asset_class": "stocks", "provider": "polygon"},
+    {"symbol": "NVDA", "name": "NVIDIA Corp.", "exchange": "NASDAQ", "asset_class": "stocks", "provider": "polygon"},
+    {"symbol": "SPY", "name": "SPDR S&P 500 ETF", "exchange": "NYSE", "asset_class": "stocks", "provider": "polygon"},
+    {"symbol": "QQQ", "name": "Invesco QQQ Trust", "exchange": "NASDAQ", "asset_class": "stocks", "provider": "polygon"},
+    {"symbol": "ES", "name": "E-mini S&P 500 Futures", "exchange": "CME", "asset_class": "futures", "provider": "polygon"},
+    {"symbol": "NQ", "name": "E-mini Nasdaq-100 Futures", "exchange": "CME", "asset_class": "futures", "provider": "polygon"},
+    {"symbol": "EURUSD", "name": "Euro / US Dollar", "exchange": "FX", "asset_class": "forex", "provider": "alpha_vantage"},
+    {"symbol": "GBPUSD", "name": "British Pound / US Dollar", "exchange": "FX", "asset_class": "forex", "provider": "alpha_vantage"},
+    {"symbol": "RELIANCE.BSE", "name": "Reliance Industries", "exchange": "BSE", "asset_class": "indian_equity", "provider": "alpha_vantage"},
+    {"symbol": "TCS.BSE", "name": "Tata Consultancy Services", "exchange": "BSE", "asset_class": "indian_equity", "provider": "alpha_vantage"},
+    {"symbol": "INFY.BSE", "name": "Infosys Ltd.", "exchange": "BSE", "asset_class": "indian_equity", "provider": "alpha_vantage"},
+    {"symbol": "HDFCBANK.BSE", "name": "HDFC Bank Ltd.", "exchange": "BSE", "asset_class": "indian_equity", "provider": "alpha_vantage"},
+]
+
+PROVIDER_RATE_LIMIT_PER_MIN: dict[str, int] = {
+    "binance_public": 60,
+    "alpha_vantage": 5,
+    "polygon": 5,
+    "synthetic_demo": 120,
+}
+
+
+def search_symbols(
+    query: str,
+    asset_class: Optional[str] = None,
+    exchange: Optional[str] = None,
+    limit: int = 20,
+) -> list[dict[str, Any]]:
+    """Search symbols across catalog + live configured providers (cached)."""
+    from app.core.cache import cache
+
+    q = (query or "").strip().upper()
+    ac = (asset_class or "").strip().lower()
+    ex = (exchange or "").strip().upper()
+    cache_key = f"md:search:{q}:{ac}:{ex}:{limit}"
+    cached = cache.get(cache_key)
+    if cached is not None:
+        return cached
+
+    results: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def _add(item: dict[str, Any]) -> None:
+        k = (item["symbol"].upper(), item.get("exchange", "").upper())
+        if k in seen:
+            return
+        if ac and item.get("asset_class", "").lower() != ac:
+            return
+        if ex and item.get("exchange", "").upper() != ex:
+            return
+        seen.add(k)
+        results.append(item)
+
+    # 1. Live Alpha Vantage search if configured & query present
+    if q and settings.ALPHA_VANTAGE_API_KEY and ac in ("", "stocks", "indian_equity", "forex"):
+        try:
+            base = validate_outbound_url("https://www.alphavantage.co", APPROVED_MARKET_DATA_HOSTS)
+            with httpx.Client(timeout=6.0) as client:
+                r = client.get(f"{base}/query", params={"function": "SYMBOL_SEARCH", "keywords": q, "apikey": settings.ALPHA_VANTAGE_API_KEY})
+                if r.status_code == 200:
+                    for m in r.json().get("bestMatches", [])[:8]:
+                        _add({
+                            "symbol": m.get("1. symbol", ""),
+                            "name": m.get("2. name", ""),
+                            "exchange": m.get("4. region", "GLOBAL"),
+                            "asset_class": ac or "stocks",
+                            "provider": "alpha_vantage",
+                            "source": "live_api",
+                        })
+        except Exception:
+            pass
+
+    # 2. Live Polygon ticker search if configured & query present
+    if q and settings.POLYGON_API_KEY:
+        try:
+            base = validate_outbound_url("https://api.polygon.io", APPROVED_MARKET_DATA_HOSTS)
+            with httpx.Client(timeout=6.0) as client:
+                r = client.get(f"{base}/v3/reference/tickers", params={"search": q, "limit": 8, "apiKey": settings.POLYGON_API_KEY})
+                if r.status_code == 200:
+                    for t in r.json().get("results", []):
+                        _add({
+                            "symbol": t.get("ticker", ""),
+                            "name": t.get("name", ""),
+                            "exchange": t.get("primary_exchange", "US"),
+                            "asset_class": ac or ("crypto" if t.get("market") == "crypto" else "stocks"),
+                            "provider": "polygon",
+                            "source": "live_api",
+                        })
+        except Exception:
+            pass
+
+    # 3. Reference catalog matches
+    for row in REFERENCE_SYMBOLS:
+        if not q or q in row["symbol"].upper() or q in row["name"].upper():
+            _add({**row, "source": "reference_catalog"})
+
+    out = results[:limit]
+    cache.set(cache_key, out, ttl_seconds=settings.MARKET_DATA_CACHE_TTL_SECONDS)
+    return out
+
+
+def fetch_and_cache_candles(
+    *,
+    db,
+    user_id: str,
+    symbol: str,
+    timeframe: str = "1h",
+    asset_class: str = "crypto",
+    preferred_provider: Optional[str] = None,
+    start_dt: Optional[datetime] = None,
+    end_dt: Optional[datetime] = None,
+    limit: int = 200,
+) -> dict[str, Any]:
+    """Fetch OHLCV candles with caching, rate limiting, and REAL-ONLY provider fallback.
+
+    NEVER silently falls back to `synthetic_demo`! Synthetic candles are returned only
+    when `preferred_provider == 'synthetic_demo'` is explicitly requested.
+    """
+    from app.core.cache import cache
+    from app.models.entities import MarketCandle
+
+    sym = symbol.upper().strip()
+    cache_key = f"md:candles:{preferred_provider or 'auto'}:{sym}:{timeframe}:{limit}:{start_dt.isoformat() if start_dt else ''}:{end_dt.isoformat() if end_dt else ''}"
+    cached = cache.get(cache_key)
+    if cached is not None:
+        return {**cached, "cached": True}
+
+    if preferred_provider == "synthetic_demo":
+        candidates = ["synthetic_demo"]
+    else:
+        ordered = []
+        if preferred_provider and preferred_provider in PROVIDER_REGISTRY and preferred_provider != "synthetic_demo":
+            ordered.append(preferred_provider)
+        for code in ("binance_public", "polygon", "alpha_vantage"):
+            p = PROVIDER_REGISTRY[code]
+            if code in ordered:
+                continue
+            if p.is_configured() and asset_class in p.asset_classes:
+                ordered.append(code)
+        candidates = ordered
+
+    attempted: list[dict[str, str]] = []
+    chosen_provider: Optional[MarketDataProvider] = None
+    fetched: list[dict[str, Any]] = []
+
+    for code in candidates:
+        p = PROVIDER_REGISTRY[code]
+        if not p.is_configured():
+            attempted.append({"provider": code, "status": "not_configured"})
+            continue
+        rl_limit = PROVIDER_RATE_LIMIT_PER_MIN.get(code, 30)
+        hits = cache.incr_with_ttl(f"md:rl:{code}:{int(datetime.now(timezone.utc).timestamp() // 60)}", 65)
+        if hits > rl_limit:
+            attempted.append({"provider": code, "status": "rate_limited"})
+            continue
+        try:
+            bars = p.fetch_candles(symbol=sym, timeframe=timeframe, start_dt=start_dt, end_dt=end_dt, limit=limit)
+            if bars:
+                chosen_provider = p
+                fetched = bars
+                attempted.append({"provider": code, "status": "ok"})
+                break
+            attempted.append({"provider": code, "status": "empty"})
+        except Exception as exc:
+            attempted.append({"provider": code, "status": f"error: {str(exc)[:120]}"})
+
+    if not chosen_provider:
+        raise RuntimeError(
+            f"No configured real market data provider returned candles for {sym} ({timeframe}). "
+            f"Attempted: {attempted}. Synthetic fallback is intentionally disabled."
+        )
+
+    inserted = 0
+    for bar in fetched:
+        dup = db.query(MarketCandle.id).filter(
+            MarketCandle.symbol == sym,
+            MarketCandle.timeframe == timeframe,
+            MarketCandle.timestamp == bar["timestamp"],
+            MarketCandle.data_source == chosen_provider.code,
+        ).first()
+        if dup:
+            continue
+        db.add(MarketCandle(
+            symbol=sym,
+            timeframe=timeframe,
+            timestamp=bar["timestamp"],
+            open=bar["open"],
+            high=bar["high"],
+            low=bar["low"],
+            close=bar["close"],
+            volume=bar["volume"],
+            data_source=chosen_provider.code,
+            owner_user_id=user_id if chosen_provider.is_synthetic else None,
+        ))
+        inserted += 1
+    db.commit()
+
+    chart = [
+        {
+            "time": int(b["timestamp"].timestamp()),
+            "iso": b["timestamp"].isoformat(),
+            "open": float(b["open"]),
+            "high": float(b["high"]),
+            "low": float(b["low"]),
+            "close": float(b["close"]),
+            "volume": float(b["volume"]),
+            "data_source": chosen_provider.code,
+        }
+        for b in fetched
+    ]
+    result = {
+        "symbol": sym,
+        "timeframe": timeframe,
+        "provider_used": chosen_provider.code,
+        "provider_name": chosen_provider.name,
+        "is_synthetic": chosen_provider.is_synthetic,
+        "fallback_used": bool(preferred_provider and chosen_provider.code != preferred_provider),
+        "attempted_providers": attempted,
+        "inserted_db": inserted,
+        "gaps": detect_missing_candles(chart, timeframe),
+        "candles": chart,
+        "cached": False,
+    }
+    cache.set(cache_key, result, ttl_seconds=settings.MARKET_DATA_CACHE_TTL_SECONDS)
+    return result

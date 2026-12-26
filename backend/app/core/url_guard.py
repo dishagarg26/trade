@@ -39,6 +39,14 @@ APPROVED_MARKET_DATA_HOSTS: set[str] = {
     "api.polygon.io",
 }
 
+APPROVED_BILLING_HOSTS: set[str] = {
+    "api.stripe.com",
+}
+
+APPROVED_STORAGE_HOSTS: set[str] = {
+    "blob.vercel-storage.com",
+}
+
 
 def _is_disallowed_ip(ip_str: str) -> bool:
     try:

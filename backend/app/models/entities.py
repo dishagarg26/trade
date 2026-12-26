@@ -327,6 +327,8 @@ class TradeAttachment(Base):
     trade_id: Mapped[str] = mapped_column(String(36), ForeignKey("trades.id", ondelete="CASCADE"), index=True, nullable=False)
     filename: Mapped[str] = mapped_column(String(255), nullable=False)
     stored_path: Mapped[str] = mapped_column(String(500), nullable=False)
+    storage_provider: Mapped[str] = mapped_column(String(24), default="local", server_default="local", nullable=False)  # local | s3 | vercel_blob
+    storage_key: Mapped[str] = mapped_column(String(500), default="", server_default="", nullable=False)
     content_type: Mapped[str] = mapped_column(String(120), default="image/png", nullable=False)
     size_bytes: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     caption: Mapped[str] = mapped_column(String(255), default="", nullable=False)
@@ -681,3 +683,72 @@ class AuditLog(Base):
     metadata_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
     ip_address: Mapped[str] = mapped_column(String(64), default="", nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, index=True, nullable=False)
+
+
+# ---------------------------------------------------------------------------
+# 11. Phase 9: Background Jobs, Broker Sync Logs, Stripe Events, Sharing
+# ---------------------------------------------------------------------------
+class BackgroundJob(Base):
+    __tablename__ = "background_jobs"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False)
+    job_type: Mapped[str] = mapped_column(String(48), index=True, nullable=False)  # broker_sync | market_data_fetch | scheduled_report | import_reconcile
+    payload_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    status: Mapped[str] = mapped_column(String(24), default="queued", index=True, nullable=False)  # queued | running | retrying | succeeded | failed
+    attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    max_attempts: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
+    result_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    error_message: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    next_run_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    started_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, index=True, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False)
+
+
+class BrokerSyncLog(Base):
+    __tablename__ = "broker_sync_logs"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False)
+    connection_id: Mapped[str] = mapped_column(String(36), ForeignKey("broker_connections.id", ondelete="CASCADE"), index=True, nullable=False)
+    broker_code: Mapped[str] = mapped_column(String(40), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), default="completed", nullable=False)  # completed | partial | failed | not_configured
+    symbol: Mapped[str] = mapped_column(String(40), default="", nullable=False)
+    sync_mode: Mapped[str] = mapped_column(String(32), default="live_api", nullable=False)
+    fetched_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    imported_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    skipped_duplicates: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    error_message: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
+    completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class StripeWebhookEvent(Base):
+    __tablename__ = "stripe_webhook_events"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    event_id: Mapped[str] = mapped_column(String(128), unique=True, index=True, nullable=False)
+    event_type: Mapped[str] = mapped_column(String(80), nullable=False)
+    payload_summary_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    processed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
+
+
+class ShareInvitation(Base):
+    __tablename__ = "share_invitations"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    owner_user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False)
+    invitee_email: Mapped[str] = mapped_column(String(255), index=True, nullable=False)
+    invitee_user_id: Mapped[Optional[str]] = mapped_column(String(36), ForeignKey("users.id", ondelete="SET NULL"), index=True, nullable=True)
+    token_hash: Mapped[str] = mapped_column(String(128), unique=True, index=True, nullable=False)
+    scope_type: Mapped[str] = mapped_column(String(32), default="account", nullable=False)  # full_readonly | account | trades | journal
+    resource_ids_json: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    permissions: Mapped[str] = mapped_column(String(24), default="read_only", nullable=False)
+    status: Mapped[str] = mapped_column(String(24), default="pending", index=True, nullable=False)  # pending | accepted | revoked | expired
+    message: Mapped[str] = mapped_column(String(500), default="", nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    accepted_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)

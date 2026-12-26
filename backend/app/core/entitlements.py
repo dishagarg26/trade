@@ -55,3 +55,24 @@ def enforce_account_limit(db: Session, user: User) -> None:
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"Plan limit reached: '{ent['plan_code']}' allows up to {ent['max_live_accounts']} live accounts. Upgrade in Subscription Management.",
         )
+
+
+def enforce_backtest_limit(db: Session, user: User) -> None:
+    from app.models.entities import BacktestingSession
+
+    ent = get_user_entitlements(db, user.id)
+    count = db.query(BacktestingSession).filter(BacktestingSession.user_id == user.id).count()
+    if count >= ent["max_backtest_sessions"]:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Plan limit reached: '{ent['plan_code']}' allows up to {ent['max_backtest_sessions']} backtesting sessions. Upgrade in Subscription Management.",
+        )
+
+
+def enforce_custom_llm(db: Session, user: User) -> None:
+    ent = get_user_entitlements(db, user.id)
+    if not ent.get("custom_llm_enabled"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Custom LLM integration requires a Pro or Institutional plan (current: '{ent['plan_code']}').",
+        )

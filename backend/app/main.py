@@ -18,10 +18,12 @@ from app.api.v1 import (
     dashboard,
     goals,
     imports,
+    jobs,
     notebook,
     psychology,
     replay,
     reports,
+    sharing,
     strategies,
     subscriptions,
     tags,
@@ -100,6 +102,8 @@ app.include_router(ai.router, prefix=API_PREFIX)
 app.include_router(psychology.router, prefix=API_PREFIX)
 app.include_router(goals.router, prefix=API_PREFIX)
 app.include_router(subscriptions.router, prefix=API_PREFIX)
+app.include_router(jobs.router, prefix=API_PREFIX)
+app.include_router(sharing.router, prefix=API_PREFIX)
 app.include_router(ws.router)
 
 

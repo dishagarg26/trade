@@ -405,7 +405,85 @@ async def generate_ai_response(question: str, snapshot: dict[str, Any]) -> tuple
                 if resp.status_code == 200:
                     data = resp.json()
                     return data["content"][0]["text"], f"anthropic:{settings.LLM_MODEL}"
+            elif provider == "gemini":
+                model = settings.LLM_MODEL or "gemini-2.0-flash"
+                resp = await client.post(
+                    f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                    params={"key": settings.LLM_API_KEY},
+                    json={
+                        "systemInstruction": {"parts": [{"text": system_prompt}]},
+                        "contents": [{"role": "user", "parts": [{"text": user_payload}]}],
+                        "generationConfig": {"temperature": 0.2, "maxOutputTokens": 900},
+                    },
+                )
+                if resp.status_code == 200:
+                    data = resp.json()
+                    parts = data["candidates"][0]["content"]["parts"]
+                    return "".join(p.get("text", "") for p in parts), f"gemini:{model}"
     except Exception:
         pass
 
     return deterministic, "statistical_engine_fallback"
+
+
+def generate_report_markdown(
+    *,
+    period: str,
+    snapshot: dict[str, Any],
+    journal_notes: list[dict[str, Any]] | None = None,
+) -> str:
+    """Build a structured, verified Daily/Weekly/Monthly review combining trades + journals."""
+    title = period.title()
+    lines = [
+        f"## EdgeLedger Automated {title} Trading Review",
+        f"*Generated: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}*",
+        "",
+        "### Core Metrics (Verified DB Records)",
+        f"- **Closed Trades:** {snapshot['closed_trades']}",
+        f"- **Net P&L:** ${snapshot['net_pnl']:,.2f}",
+        f"- **Win Rate:** {snapshot['win_rate']}%",
+        f"- **Profit Factor:** {snapshot['profit_factor'] if snapshot['profit_factor'] is not None else '∞'}",
+        f"- **Expectancy:** ${snapshot['expectancy']:,.2f} / trade",
+        f"- **Max Drawdown:** ${snapshot['max_drawdown']:,.2f}",
+    ]
+    if snapshot.get("strategies_ranked"):
+        lines.append("\n### Strategy Breakdown")
+        for s in snapshot["strategies_ranked"][:5]:
+            lines.append(f"- **{s['strategy']}**: ${s['net_pnl']:,.2f} ({s['win_rate']}% WR across {s['trades']} trades)")
+    if snapshot.get("top_mistakes"):
+        lines.append("\n### Recurring Mistakes")
+        for m in snapshot["top_mistakes"][:4]:
+            lines.append(f"- **{m['mistake']}**: {m['count']}x (impact: ${m['net_pnl_impact']:,.2f})")
+    ra = snapshot.get("rule_adherence", {})
+    if ra.get("adherence_pct") is not None:
+        lines.append(f"\n### Discipline & Rule Adherence\n- **{ra['adherence_pct']}%** ({ra['followed']} followed / {ra['violated']} violated)")
+    if journal_notes:
+        lines.append("\n### Journal Reflections & Mood Summary")
+        for j in journal_notes[:5]:
+            mood_txt = f" (Mood: {j['mood']})" if j.get("mood") else ""
+            snippet = (j.get("lessons_learned") or j.get("content") or "")[:180].strip()
+            lines.append(f"- **{j.get('date') or 'Note'}**{mood_txt}: {snippet or 'No text recorded.'}")
+    lines.append("\n---\n*Observation only — derived strictly from recorded trades & journal entries. Not financial advice.*")
+    return "\n".join(lines)
+
+
+def extract_query_filters(message: str, available_symbols: list[str]) -> dict[str, Any]:
+    """Lightweight deterministic NL filter extractor (date range, direction, symbol)."""
+    m = message.lower()
+    now = datetime.now(timezone.utc)
+    filters: dict[str, Any] = {}
+    if "today" in m:
+        filters["start_dt"] = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    elif "last 7" in m or "this week" in m or "past week" in m:
+        filters["start_dt"] = now - timedelta(days=7)
+    elif "last 30" in m or "this month" in m or "past month" in m:
+        filters["start_dt"] = now - timedelta(days=30)
+    if " long" in f" {m}" and "short" not in m:
+        filters["direction"] = "long"
+    elif " short" in f" {m}" and "long" not in m:
+        filters["direction"] = "short"
+    for sym in available_symbols:
+        if sym and len(sym) >= 2 and sym.lower() in m.split():
+            filters["symbol"] = sym.upper()
+            break
+    return filters

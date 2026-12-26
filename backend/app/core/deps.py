@@ -10,6 +10,7 @@ from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
 
+from app.core.cache import cache
 from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.security import decode_token
@@ -17,7 +18,7 @@ from app.core.security import decode_token
 settings = get_settings()
 bearer_scheme = HTTPBearer(auto_error=False)
 
-# Simple sliding-window rate limiter (Redis-backed upgrade available in production)
+# Sliding-window fallback when Redis is unavailable
 _rate_lock = threading.Lock()
 _rate_buckets: dict[str, deque[float]] = defaultdict(deque)
 
@@ -26,9 +27,18 @@ def check_rate_limit(request: Request) -> None:
     if settings.ENVIRONMENT == "test":
         return
     client_ip = request.client.host if request.client else "unknown"
+    limit = settings.RATE_LIMIT_PER_MINUTE
+    if cache.mode == "redis":
+        window_bucket = int(time.time() // 60)
+        count = cache.incr_with_ttl(f"rl:{client_ip}:{window_bucket}", ttl_seconds=65)
+        if count > limit:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Rate limit exceeded. Please wait before retrying.",
+            )
+        return
     now = time.monotonic()
     window = 60.0
-    limit = settings.RATE_LIMIT_PER_MINUTE
     with _rate_lock:
         bucket = _rate_buckets[client_ip]
         while bucket and now - bucket[0] > window:
