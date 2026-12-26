@@ -19,6 +19,7 @@ from app.api.v1 import (
     goals,
     imports,
     jobs,
+    live_market,
     notebook,
     psychology,
     replay,
@@ -107,6 +108,8 @@ app.include_router(goals.router, prefix=API_PREFIX)
 app.include_router(subscriptions.router, prefix=API_PREFIX)
 app.include_router(jobs.router, prefix=API_PREFIX)
 app.include_router(sharing.router, prefix=API_PREFIX)
+app.include_router(live_market.router, prefix=API_PREFIX)
+app.include_router(live_market.ws_router)
 app.include_router(ws.router)
 
 

@@ -1,0 +1,408 @@
+"use client";
+
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import Link from "next/link";
+import { useQuery } from "@tanstack/react-query";
+import { Activity, Wifi, WifiOff, RefreshCw, ArrowUpRight, ArrowDownRight } from "lucide-react";
+import { apiFetch } from "@/lib/api";
+import { CandlestickChart } from "@/components/charts/CandlestickChart";
+import { Badge, Button, Card, CardContent, CardHeader, CardTitle, Select } from "@/components/ui/primitives";
+import { cn } from "@/lib/utils";
+
+type CandlePoint = {
+  time: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+};
+
+type TickerItem = {
+  symbol: string;
+  last_price: number;
+  price_change: number;
+  price_change_percent: number;
+  high_24h: number;
+  low_24h: number;
+  volume_24h: number;
+  quote_volume_24h?: number;
+};
+
+const WATCHLIST = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "AVAXUSDT"];
+const INTERVALS = ["1m", "5m", "15m", "1h", "4h", "1d"];
+const WS_BASE = "wss://stream.binance.com:9443";
+
+function calcSMA(candles: CandlePoint[], period: number) {
+  const out: { time: number; value: number }[] = [];
+  let sum = 0;
+  for (let i = 0; i < candles.length; i++) {
+    sum += candles[i].close;
+    if (i >= period) sum -= candles[i - period].close;
+    if (i >= period - 1) out.push({ time: candles[i].time, value: Number((sum / period).toFixed(4)) });
+  }
+  return out;
+}
+
+function calcEMA(candles: CandlePoint[], period: number) {
+  if (candles.length < period) return [];
+  const k = 2 / (period + 1);
+  let ema = candles.slice(0, period).reduce((s, c) => s + c.close, 0) / period;
+  const out = [{ time: candles[period - 1].time, value: Number(ema.toFixed(4)) }];
+  for (let i = period; i < candles.length; i++) {
+    ema = candles[i].close * k + ema * (1 - k);
+    out.push({ time: candles[i].time, value: Number(ema.toFixed(4)) });
+  }
+  return out;
+}
+
+function calcVWAP(candles: CandlePoint[]) {
+  let cumPV = 0;
+  let cumV = 0;
+  return candles.map((c) => {
+    const tp = (c.high + c.low + c.close) / 3;
+    cumPV += tp * c.volume;
+    cumV += c.volume;
+    return { time: c.time, value: Number((cumV > 0 ? cumPV / cumV : tp).toFixed(4)) };
+  });
+}
+
+function fmtPrice(p: number) {
+  if (!Number.isFinite(p)) return "—";
+  if (p >= 1000) return p.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  if (p >= 1) return p.toFixed(4);
+  return p.toFixed(6);
+}
+
+export default function LiveMarketPage() {
+  const [symbol, setSymbol] = useState("BTCUSDT");
+  const [interval, setIntervalTf] = useState("1m");
+  const [indicators, setIndicators] = useState<string[]>(["ema", "vwap"]);
+  const [wsState, setWsState] = useState<"connecting" | "live" | "polling" | "error">("connecting");
+  const [liveCandles, setLiveCandles] = useState<CandlePoint[]>([]);
+  const [liveTickers, setLiveTickers] = useState<Record<string, TickerItem>>({});
+  const [lastTickAt, setLastTickAt] = useState<string | null>(null);
+  const wsRef = useRef<WebSocket | null>(null);
+  const retryRef = useRef<number>(0);
+
+  // Initial real REST klines snapshot (also serves as fallback when WSS is blocked)
+  const { data: klinesResp, isFetching: klinesLoading, refetch: refetchKlines } = useQuery({
+    queryKey: ["live-klines", symbol, interval],
+    queryFn: () => apiFetch(`/api/v1/live/klines?symbol=${symbol}&interval=${interval}&limit=120`),
+    refetchInterval: wsState === "polling" ? 8000 : false,
+  });
+
+  // Initial real REST 24h ticker snapshot
+  const { data: tickerResp } = useQuery({
+    queryKey: ["live-tickers"],
+    queryFn: () => apiFetch(`/api/v1/live/tickers?symbols=${WATCHLIST.join(",")}`),
+    refetchInterval: wsState === "live" ? 30000 : 10000,
+  });
+
+  // Real REST top-of-book depth
+  const { data: orderbook } = useQuery({
+    queryKey: ["live-orderbook", symbol],
+    queryFn: () => apiFetch(`/api/v1/live/orderbook?symbol=${symbol}&limit=12`),
+    refetchInterval: 4000,
+  });
+
+  useEffect(() => {
+    if (klinesResp?.candles) {
+      setLiveCandles(klinesResp.candles);
+    }
+  }, [klinesResp]);
+
+  useEffect(() => {
+    if (tickerResp?.tickers) {
+      const map: Record<string, TickerItem> = {};
+      for (const t of tickerResp.tickers) map[t.symbol] = t;
+      setLiveTickers((prev) => ({ ...prev, ...map }));
+    }
+  }, [tickerResp]);
+
+  // Direct read-only Binance public WebSocket stream with automatic reconnect + REST fallback
+  useEffect(() => {
+    let closed = false;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const connect = () => {
+      if (closed) return;
+      setWsState("connecting");
+      const klineStream = `${symbol.toLowerCase()}@kline_${interval}`;
+      const tickerStreams = WATCHLIST.map((s) => `${s.toLowerCase()}@ticker`);
+      const url = `${WS_BASE}/stream?streams=${[klineStream, ...tickerStreams].join("/")}`;
+
+      try {
+        const ws = new WebSocket(url);
+        wsRef.current = ws;
+
+        ws.onopen = () => {
+          if (closed) return;
+          retryRef.current = 0;
+          setWsState("live");
+        };
+
+        ws.onmessage = (evt) => {
+          if (closed) return;
+          try {
+            const packet = JSON.parse(evt.data);
+            const data = packet?.data;
+            if (!data) return;
+
+            if (data.e === "kline" && data.k) {
+              const k = data.k;
+              const bar: CandlePoint = {
+                time: Math.floor(Number(k.t) / 1000),
+                open: Number(k.o),
+                high: Number(k.h),
+                low: Number(k.l),
+                close: Number(k.c),
+                volume: Number(k.v),
+              };
+              setLiveCandles((prev) => {
+                if (prev.length === 0) return [bar];
+                const last = prev[prev.length - 1];
+                if (last.time === bar.time) {
+                  return [...prev.slice(0, -1), bar];
+                }
+                if (bar.time > last.time) {
+                  return [...prev.slice(-199), bar];
+                }
+                return prev;
+              });
+              setLastTickAt(new Date().toLocaleTimeString());
+            } else if (data.e === "24hrTicker" && data.s) {
+              setLiveTickers((prev) => ({
+                ...prev,
+                [data.s]: {
+                  symbol: data.s,
+                  last_price: Number(data.c),
+                  price_change: Number(data.p),
+                  price_change_percent: Number(data.P),
+                  high_24h: Number(data.h),
+                  low_24h: Number(data.l),
+                  volume_24h: Number(data.v),
+                },
+              }));
+            }
+          } catch {
+            // ignore malformed frames
+          }
+        };
+
+        ws.onerror = () => {
+          if (closed) return;
+          setWsState("polling");
+        };
+
+        ws.onclose = () => {
+          if (closed) return;
+          setWsState("polling");
+          if (retryRef.current < 5) {
+            const delay = Math.min(15000, 1500 * 2 ** retryRef.current);
+            retryRef.current += 1;
+            reconnectTimer = setTimeout(connect, delay);
+          }
+        };
+      } catch {
+        setWsState("polling");
+      }
+    };
+
+    connect();
+    return () => {
+      closed = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (wsRef.current) {
+        try {
+          wsRef.current.close();
+        } catch {
+          // ignore
+        }
+      }
+    };
+  }, [symbol, interval]);
+
+  const activeTicker = liveTickers[symbol];
+  const overlays = useMemo(() => {
+    const out: { name: string; color: string; data: { time: number; value: number }[] }[] = [];
+    if (liveCandles.length < 2) return out;
+    if (indicators.includes("ema")) {
+      out.push({ name: "EMA 9", color: "#38BDF8", data: calcEMA(liveCandles, 9) });
+      out.push({ name: "EMA 21", color: "#818CF8", data: calcEMA(liveCandles, 21) });
+    }
+    if (indicators.includes("sma")) {
+      out.push({ name: "SMA 20", color: "#F59E0B", data: calcSMA(liveCandles, 20) });
+    }
+    if (indicators.includes("vwap")) {
+      out.push({ name: "VWAP", color: "#EC4899", data: calcVWAP(liveCandles) });
+    }
+    return out;
+  }, [liveCandles, indicators]);
+
+  const toggleInd = (ind: string) =>
+    setIndicators((prev) => (prev.includes(ind) ? prev.filter((x) => x !== ind) : [...prev, ind]));
+
+  const maxBidQty = Math.max(0.0001, ...(orderbook?.bids || []).map((b: any) => b.qty));
+  const maxAskQty = Math.max(0.0001, ...(orderbook?.asks || []).map((a: any) => a.qty));
+
+  return (
+    <div className="space-y-4">
+      {/* Header */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+        <div>
+          <h1 className="text-xl font-bold tracking-tight flex items-center gap-2">
+            <Activity className="h-5 w-5 text-accent" /> Live Market Dashboard
+          </h1>
+          <p className="text-xs text-muted">Real-time Binance Public Spot WebSocket feed with automatic REST fallback. Zero synthetic prices.</p>
+        </div>
+        <div className="flex items-center gap-2 flex-wrap">
+          <Badge variant={wsState === "live" ? "profit" : wsState === "connecting" ? "accent" : "warn"}>
+            {wsState === "live" ? <Wifi className="h-3 w-3" /> : <WifiOff className="h-3 w-3" />}
+            {wsState === "live" ? "LIVE WS" : wsState === "connecting" ? "Connecting…" : "REST Polling"}
+          </Badge>
+          <Badge variant="outline">Binance Public (No API Key)</Badge>
+          <Button size="sm" variant="outline" onClick={() => refetchKlines()}>
+            <RefreshCw className={cn("h-3.5 w-3.5", klinesLoading && "animate-spin")} /> Sync
+          </Button>
+        </div>
+      </div>
+
+      {/* Watchlist Strip */}
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+        {WATCHLIST.map((sym) => {
+          const t = liveTickers[sym];
+          const pct = t?.price_change_percent ?? 0;
+          const isUp = pct >= 0;
+          return (
+            <button
+              key={sym}
+              onClick={() => setSymbol(sym)}
+              className={cn(
+                "rounded-xl border p-3 text-left transition-colors bg-surface",
+                symbol === sym ? "border-accent ring-1 ring-accent/40" : "border-border hover:border-accent/40"
+              )}
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold">{sym.replace("USDT", "")}<span className="text-muted font-normal">/USDT</span></span>
+                <span className={cn("text-[10px] font-mono inline-flex items-center", isUp ? "text-profit" : "text-loss")}>
+                  {isUp ? <ArrowUpRight className="h-3 w-3" /> : <ArrowDownRight className="h-3 w-3" />}
+                  {pct.toFixed(2)}%
+                </span>
+              </div>
+              <div className="font-mono text-sm font-semibold mt-1">{t ? `$${fmtPrice(t.last_price)}` : "—"}</div>
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Active Pair Stats + Chart & Order Book */}
+      <div className="grid grid-cols-1 lg:grid-cols-4 gap-4">
+        <Card className="lg:col-span-3">
+          <CardHeader className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-3 flex-wrap">
+              <CardTitle className="flex items-center gap-2">
+                {symbol}
+                {activeTicker && (
+                  <span className={cn("font-mono text-base", activeTicker.price_change_percent >= 0 ? "text-profit" : "text-loss")}>
+                    ${fmtPrice(activeTicker.last_price)}
+                  </span>
+                )}
+              </CardTitle>
+              {activeTicker && (
+                <div className="flex items-center gap-3 text-[11px] font-mono text-muted">
+                  <span>H: ${fmtPrice(activeTicker.high_24h)}</span>
+                  <span>L: ${fmtPrice(activeTicker.low_24h)}</span>
+                  {lastTickAt && <span>Tick: {lastTickAt}</span>}
+                </div>
+              )}
+            </div>
+            <div className="flex items-center gap-2 flex-wrap">
+              <Select value={interval} onChange={(e) => setIntervalTf(e.target.value)} className="w-20 h-8 text-xs">
+                {INTERVALS.map((iv) => <option key={iv} value={iv}>{iv}</option>)}
+              </Select>
+              {["ema", "sma", "vwap"].map((ind) => (
+                <button
+                  key={ind}
+                  onClick={() => toggleInd(ind)}
+                  className={cn(
+                    "px-2 py-1 rounded border text-[10px] uppercase font-medium",
+                    indicators.includes(ind) ? "bg-accent/20 border-accent text-accent" : "border-border text-muted"
+                  )}
+                >
+                  {ind}
+                </button>
+              ))}
+            </div>
+          </CardHeader>
+          <CardContent>
+            {liveCandles.length > 0 ? (
+              <CandlestickChart candles={liveCandles} overlays={overlays} height={420} />
+            ) : (
+              <div className="h-[420px] flex items-center justify-center text-xs text-muted">
+                Connecting to real-time Binance public market data…
+              </div>
+            )}
+            <div className="mt-3 flex items-center justify-between flex-wrap gap-2 text-[11px] text-muted border-t border-border pt-2.5">
+              <span>Provenance: <strong>binance_public</strong> (real spot market data, not synthetic)</span>
+              <div className="flex items-center gap-3">
+                <Link href="/backtesting" className="text-accent hover:underline">Open Backtesting →</Link>
+                <Link href="/trades" className="text-accent hover:underline">Log Trade →</Link>
+              </div>
+            </div>
+          </CardContent>
+        </Card>
+
+        {/* Live Top-of-Book Order Book */}
+        <Card className="flex flex-col">
+          <CardHeader>
+            <CardTitle className="text-sm">Order Book (Top 12)</CardTitle>
+            {orderbook?.spread_bps !== undefined && (
+              <Badge variant="outline" className="font-mono text-[10px]">Spread {orderbook.spread_bps} bps</Badge>
+            )}
+          </CardHeader>
+          <CardContent className="flex-1 space-y-2 text-[11px] font-mono">
+            <div className="grid grid-cols-3 text-[10px] font-sans text-muted px-1">
+              <span>Price</span>
+              <span className="text-right">Size</span>
+              <span className="text-right">Total</span>
+            </div>
+            {/* Asks (reversed so lowest ask sits near mid) */}
+            <div className="space-y-0.5">
+              {(orderbook?.asks || []).slice(0, 10).reverse().map((a: any, i: number) => (
+                <div key={`a-${i}`} className="relative grid grid-cols-3 px-1 py-0.5 rounded overflow-hidden">
+                  <div
+                    className="absolute inset-y-0 right-0 bg-rose-500/15"
+                    style={{ width: `${Math.min(100, (a.qty / maxAskQty) * 100)}%` }}
+                  />
+                  <span className="relative text-loss">{fmtPrice(a.price)}</span>
+                  <span className="relative text-right">{a.qty.toFixed(4)}</span>
+                  <span className="relative text-right text-muted">{Math.round(a.total).toLocaleString()}</span>
+                </div>
+              ))}
+            </div>
+            <div className="border-y border-border py-1.5 text-center font-bold text-xs">
+              {orderbook?.best_bid && orderbook?.best_ask
+                ? `$${fmtPrice((orderbook.best_bid + orderbook.best_ask) / 2)}`
+                : "—"}
+            </div>
+            {/* Bids */}
+            <div className="space-y-0.5">
+              {(orderbook?.bids || []).slice(0, 10).map((b: any, i: number) => (
+                <div key={`b-${i}`} className="relative grid grid-cols-3 px-1 py-0.5 rounded overflow-hidden">
+                  <div
+                    className="absolute inset-y-0 right-0 bg-emerald-500/15"
+                    style={{ width: `${Math.min(100, (b.qty / maxBidQty) * 100)}%` }}
+                  />
+                  <span className="relative text-profit">{fmtPrice(b.price)}</span>
+                  <span className="relative text-right">{b.qty.toFixed(4)}</span>
+                  <span className="relative text-right text-muted">{Math.round(b.total).toLocaleString()}</span>
+                </div>
+              ))}
+            </div>
+          </CardContent>
+        </Card>
+      </div>
+    </div>
+  );
+}

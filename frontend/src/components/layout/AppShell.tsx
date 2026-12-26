@@ -12,6 +12,7 @@ import {
   BarChart3,
   Target,
   PlayCircle,
+  Activity,
   FlaskConical,
   LineChart,
   Sparkles,
@@ -54,6 +55,7 @@ const NAV_GROUPS = [
   {
     title: "SIMULATION",
     items: [
+      { href: "/live-market", label: "Live Market", icon: Activity },
       { href: "/replay", label: "Trade Replay", icon: PlayCircle },
       { href: "/backtesting", label: "Backtesting Sessions", icon: FlaskConical },
       { href: "/backtesting/analytics", label: "Backtesting Analytics", icon: LineChart },
