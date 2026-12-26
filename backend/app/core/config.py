@@ -10,6 +10,13 @@ from typing import List
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
+_ON_SERVERLESS = bool(os.environ.get("VERCEL") or os.environ.get("AWS_LAMBDA_FUNCTION_NAME"))
+_DEFAULT_DB = (
+    "sqlite:////tmp/edgeledger.db"
+    if _ON_SERVERLESS
+    else f"sqlite:///{(BACKEND_ROOT / 'edgeledger.db').as_posix()}"
+)
+_DEFAULT_UPLOAD = "/tmp/edgeledger_uploads" if _ON_SERVERLESS else str(BACKEND_ROOT / "uploads")
 
 
 class Settings(BaseSettings):
@@ -20,7 +27,7 @@ class Settings(BaseSettings):
     )
 
     APP_NAME: str = "EdgeLedger"
-    ENVIRONMENT: str = "development"
+    ENVIRONMENT: str = "production" if _ON_SERVERLESS else "development"
     DEBUG: bool = False
 
     # Security
@@ -30,8 +37,8 @@ class Settings(BaseSettings):
     REFRESH_TOKEN_EXPIRE_DAYS: int = 14
     ENCRYPTION_KEY: str = ""  # Optional Fernet key; derived deterministically from SECRET_KEY if omitted in dev
 
-    # Database (PostgreSQL in prod; SQLite default for seamless local dev)
-    DATABASE_URL: str = f"sqlite:///{(BACKEND_ROOT / 'edgeledger.db').as_posix()}"
+    # Database (PostgreSQL in prod; SQLite default for seamless local dev; /tmp fallback on serverless)
+    DATABASE_URL: str = _DEFAULT_DB
 
     # Redis (optional locally; automatic in-memory fallback)
     REDIS_URL: str = ""
@@ -66,7 +73,7 @@ class Settings(BaseSettings):
     RATE_LIMIT_PER_MINUTE: int = 180
 
     # Uploads
-    UPLOAD_DIR: str = str(BACKEND_ROOT / "uploads")
+    UPLOAD_DIR: str = _DEFAULT_UPLOAD
     MAX_UPLOAD_MB: int = 15
 
     # Default breakeven threshold in currency units
