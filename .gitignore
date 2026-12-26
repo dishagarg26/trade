@@ -21,7 +21,9 @@ backend/uploads/
 !backend/uploads/.gitkeep
 
 # Node / Frontend
+node_modules/
 frontend/node_modules/
+.neon
 frontend/.next/
 frontend/out/
 frontend/next-env.d.ts
@@ -36,3 +38,5 @@ pnpm-debug.log*
 .DS_Store
 Thumbs.db
 *.log
+.neon
+node_modules/
