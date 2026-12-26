@@ -1,39 +1,48 @@
 """Dedicated, decimal-safe Trading Mathematics & Quantitative Analytics Engine.
 
-Metric Definitions:
--------------------
-- Gross P&L (Long):  (Exit - Entry) * ClosedQty * ContractMultiplier * FxRate
-- Gross P&L (Short): (Entry - Exit) * ClosedQty * ContractMultiplier * FxRate
-- Trading Costs:     Commissions + Fees + Swap Charges
-- Net P&L:           Gross P&L - Trading Costs
-- Realized vs Unrealized: Only closed portion contributes to Gross/Net P&L and realized metrics.
-- Breakeven:         |Net P&L| <= breakeven_threshold (default 0.01)
-- Win Rate (%):      Winning Closed Trades / Total Closed Trades * 100
-- Day Win Rate (%):  Winning Trading Days / Total Trading Days * 100
-- Profit Factor:     Sum(Winning Trade Net P&L) / |Sum(Losing Trade Net P&L)|
-                     Returns None (undefined / infinity sentinel) if Gross Loss == 0 and Gross Profit > 0.
-- Win/Loss Ratio:    Avg Winning Trade / |Avg Losing Trade|
-- Expectancy:        Sum(Net P&L of Closed Trades) / Total Closed Trades
-                     Equivalently: (Win% * AvgWin) - (Loss% * |AvgLoss|) for closed trades (including BE in denom)
-- Initial Risk:      |Entry - StopLoss| * Qty * ContractMultiplier * FxRate (if stop_loss provided)
-- R-Multiple:        Realized Net P&L / Initial Risk (None if Initial Risk missing or zero)
-- Planned R:R:       |ProfitTarget - Entry| / |Entry - StopLoss|
-- ROI (%):           Net P&L / (Entry * Qty * ContractMultiplier * FxRate) * 100
-- Equity Curve:      Starts at sum(initial_balance), applies cash flows (deposits/withdrawals) and realized Net P&L chronologically.
-- Max Drawdown:      Maximum peak-to-trough decline in account equity (absolute & percent).
-- Average Drawdown:  Mean of all underwater drawdown values (points where equity < running peak).
-- Sharpe Ratio:      Annualized mean(daily_return) / std(daily_return, ddof=1) * sqrt(252) (Rf = 0 default).
-- Sortino Ratio:     Annualized mean(daily_return) / downside_deviation * sqrt(252).
-- MFE / MAE:         Optional excursion values computed from candles when available or stored per trade.
+Metric Definitions (v2 — Audited & Cash-Flow-Neutral):
+------------------------------------------------------
+- Gross P&L (Long):          (Exit - Entry) * ClosedQty * ContractMultiplier * FxRate
+- Gross P&L (Short):         (Entry - Exit) * ClosedQty * ContractMultiplier * FxRate
+- Commission Allocation:     On partial closes, entry commissions/fees are allocated
+                             proportionally by (closed_qty / total_entry_qty); exit
+                             commissions/fees are charged in full as realized.
+- Position Reversal:         When exit quantity exceeds open FIFO lots, the excess
+                             quantity is flagged (`over_exit_detected=True`,
+                             `reversal_qty`, `reversal_side`) rather than dropped.
+- Net P&L:                   Gross P&L - Allocated Trading Costs
+- Realized vs Unrealized:    Only closed portion contributes to Gross/Net P&L and realized metrics.
+- Breakeven:                 |Net P&L| <= breakeven_threshold (default 0.01)
+- Win Rate (%):              Winning Closed Trades / Total Closed Trades * 100
+- Day Win Rate (%):          Winning Trading Days / Total Trading Days * 100 (timezone-aware)
+- Profit Factor:             Sum(Winning Trade Net P&L) / |Sum(Losing Trade Net P&L)|
+                             Returns None when Gross Loss == 0 and Gross Profit > 0.
+- Win/Loss Ratio:            Avg Winning Trade / |Avg Losing Trade|
+- Expectancy:                Sum(Net P&L of Closed Trades) / Total Closed Trades
+- Initial Risk:              |Entry - StopLoss| * Qty * ContractMultiplier * FxRate
+- R-Multiple:                Realized Net P&L / Allocated Initial Risk
+- Planned R:R:               |ProfitTarget - Entry| / |Entry - StopLoss|
+- ROI (%):                   Net P&L / (Entry * ClosedQty * ContractMultiplier * FxRate) * 100
+- Unitized NAV (TWR):        Starts at 1.0000; deposits/withdrawals add/redeem units at
+                             current NAV so cash flows NEVER distort drawdown or returns!
+- Max Drawdown ($):          Maximum peak-to-trough decline in cumulative realized trade P&L
+                             (strictly cash-flow-neutral).
+- Max Drawdown (%):          Maximum peak-to-trough percentage decline in the unitized NAV index
+                             (strictly cash-flow-neutral; withdrawals never inflate DD%).
+- Average Drawdown ($):      Mean of underwater cumulative-P&L drawdown observations.
+- Sharpe Ratio:              Annualized mean(Modified Dietz daily return) / sample std * sqrt(252).
+- Sortino Ratio:             Annualized mean(Modified Dietz daily return) / downside dev (MAR=0) * sqrt(252).
+- MFE / MAE:                 Calculated accurately from OHLCV candles inside trade window.
 """
 from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass, field
-from datetime import datetime, date, timezone
+from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from math import sqrt
-from typing import Iterable, Optional, Sequence
+from typing import Mapping, Optional, Sequence
+from zoneinfo import ZoneInfo
 
 ZERO = Decimal("0")
 ONE = Decimal("1")
@@ -44,9 +53,10 @@ def to_decimal(value: object, default: Decimal = ZERO) -> Decimal:
     if value is None or value == "":
         return default
     if isinstance(value, Decimal):
-        return value
+        return value if value.is_finite() else default
     try:
-        return Decimal(str(value))
+        d = Decimal(str(value))
+        return d if d.is_finite() else default
     except (InvalidOperation, ValueError, TypeError):
         return default
 
@@ -63,6 +73,92 @@ def safe_float(value: Optional[Decimal], ndigits: int = 4) -> Optional[float]:
     if value is None:
         return None
     return round(float(value), ndigits)
+
+
+def _to_tz(dt: datetime, tz_name: str = "UTC") -> datetime:
+    utc_dt = dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    try:
+        return utc_dt.astimezone(ZoneInfo(tz_name))
+    except Exception:
+        return utc_dt.astimezone(timezone.utc)
+
+
+def convert_currency(
+    amount: Decimal | float | int | str,
+    from_currency: str,
+    to_currency: str,
+    fx_rates_to_usd: Mapping[str, Decimal | float | str],
+) -> Decimal:
+    """Decimal-safe currency conversion using a map of currency -> USD value per 1 unit.
+
+    Example: fx_rates_to_usd = {"USD": 1, "EUR": 1.08, "INR": 0.0119}
+    """
+    amt = to_decimal(amount)
+    src = from_currency.upper().strip()
+    dst = to_currency.upper().strip()
+    if src == dst:
+        return q4(amt)
+    if src not in fx_rates_to_usd:
+        raise ValueError(f"Missing FX rate for source currency: {src}")
+    if dst not in fx_rates_to_usd:
+        raise ValueError(f"Missing FX rate for target currency: {dst}")
+    src_usd = to_decimal(fx_rates_to_usd[src])
+    dst_usd = to_decimal(fx_rates_to_usd[dst])
+    if src_usd <= ZERO or dst_usd <= ZERO:
+        raise ValueError("FX rates must be strictly positive.")
+    amount_in_usd = amt * src_usd
+    return q4(amount_in_usd / dst_usd)
+
+
+def compute_mfe_mae(
+    direction: str,
+    entry_price: Decimal,
+    entry_time: datetime,
+    exit_time: Optional[datetime],
+    candles: Sequence[dict],
+    quantity: Decimal = ONE,
+    contract_multiplier: Decimal = ONE,
+    fx_rate: Decimal = ONE,
+) -> dict[str, Optional[Decimal]]:
+    """Calculate Maximum Favorable Excursion (MFE) and Maximum Adverse Excursion (MAE)
+    in account currency from OHLCV candles overlapping [entry_time, exit_time]."""
+    if not candles:
+        return {"mfe": None, "mae": None, "mfe_price": None, "mae_price": None}
+
+    et = int((entry_time if entry_time.tzinfo else entry_time.replace(tzinfo=timezone.utc)).timestamp())
+    xt = int((exit_time if exit_time.tzinfo else exit_time.replace(tzinfo=timezone.utc)).timestamp()) if exit_time else None
+
+    window = [c for c in candles if c["time"] >= et and (xt is None or c["time"] <= xt)]
+    if not window:
+        # Fall back to closest bar around entry
+        closest = min(candles, key=lambda c: abs(c["time"] - et))
+        window = [closest]
+
+    ep = to_decimal(entry_price)
+    qty = to_decimal(quantity, ONE)
+    mult = to_decimal(contract_multiplier, ONE)
+    fx = to_decimal(fx_rate, ONE)
+
+    max_high = max(to_decimal(c["high"]) for c in window)
+    min_low = min(to_decimal(c["low"]) for c in window)
+
+    if direction.lower() == "long":
+        mfe_per_unit = max(ZERO, max_high - ep)
+        mae_per_unit = max(ZERO, ep - min_low)
+        mfe_price = max_high
+        mae_price = min_low
+    else:
+        mfe_per_unit = max(ZERO, ep - min_low)
+        mae_per_unit = max(ZERO, max_high - ep)
+        mfe_price = min_low
+        mae_price = max_high
+
+    return {
+        "mfe": q4(mfe_per_unit * qty * mult * fx),
+        "mae": q4(-(mae_per_unit * qty * mult * fx)),
+        "mfe_price": q4(mfe_price),
+        "mae_price": q4(mae_price),
+    }
 
 
 @dataclass
@@ -91,6 +187,10 @@ class ReconstructedTradeMetrics:
     commissions: Decimal
     fees: Decimal
     swap_charges: Decimal
+    allocated_commissions: Decimal
+    allocated_fees: Decimal
+    allocated_swap: Decimal
+    unallocated_costs: Decimal
     gross_pnl: Decimal
     net_pnl: Decimal
     unrealized_pnl: Decimal
@@ -99,6 +199,10 @@ class ReconstructedTradeMetrics:
     planned_rr: Optional[Decimal]
     r_multiple: Optional[Decimal]
     holding_duration_seconds: Optional[int]
+    over_exit_detected: bool = False
+    reversal_qty: Decimal = ZERO
+    reversal_side: Optional[str] = None
+    reversal_avg_price: Optional[Decimal] = None
 
 
 def compute_single_trade_metrics(
@@ -150,10 +254,11 @@ def compute_single_trade_metrics(
             gross_pnl = (xp - ep) * closed_q * mult * fx
         else:
             gross_pnl = (ep - xp) * closed_q * mult * fx
-        net_pnl = gross_pnl - total_costs
+        alloc_ratio = (closed_q / qty) if qty > ZERO else ONE
+        allocated_costs = total_costs * alloc_ratio if open_q > ZERO else total_costs
+        net_pnl = gross_pnl - allocated_costs
         status = "closed" if open_q == ZERO else "partial"
     else:
-        # Open trade: trading costs already incurred stay separated from unrealized P&L
         net_pnl = -total_costs if total_costs > ZERO else ZERO
         status = "open"
 
@@ -164,7 +269,6 @@ def compute_single_trade_metrics(
         else:
             unrealized_pnl = (ep - mp) * open_q * mult * fx
 
-    # Initial Risk & R-Multiple
     initial_risk: Optional[Decimal] = None
     if explicit_initial_risk is not None and to_decimal(explicit_initial_risk) > ZERO:
         initial_risk = to_decimal(explicit_initial_risk)
@@ -191,19 +295,16 @@ def compute_single_trade_metrics(
         if scaled_risk > ZERO:
             r_multiple = q4(net_pnl / scaled_risk)
 
-    # ROI % on notional entry value
     roi_percent: Optional[Decimal] = None
     notional = ep * (closed_q if closed_q > ZERO else qty) * mult * fx
     if status in ("closed", "partial") and notional > ZERO:
         roi_percent = q4((net_pnl / notional) * HUNDRED)
 
-    # Holding duration
     holding_duration_seconds: Optional[int] = None
     if entry_time is not None and exit_time is not None:
         et = entry_time if entry_time.tzinfo else entry_time.replace(tzinfo=timezone.utc)
         xt = exit_time if exit_time.tzinfo else exit_time.replace(tzinfo=timezone.utc)
-        delta = int((xt - et).total_seconds())
-        holding_duration_seconds = max(0, delta)
+        holding_duration_seconds = max(0, int((xt - et).total_seconds()))
 
     return {
         "status": status,
@@ -226,8 +327,11 @@ def reconstruct_trade_from_executions(
     stop_loss: Optional[Decimal] = None,
     profit_target: Optional[Decimal] = None,
     direction_hint: Optional[str] = None,
+    mark_price: Optional[Decimal] = None,
 ) -> ReconstructedTradeMetrics:
-    """Reconstruct weighted-average entry/exit, partial closes, scaling in/out, and FIFO P&L."""
+    """Reconstruct weighted-average entry/exit, proportional partial-close commission
+    allocation, unrealized P&L on remaining open lots, FIFO realized P&L, and
+    position-reversal / oversized-exit detection."""
     if not executions:
         raise ValueError("At least one execution is required to reconstruct a trade")
 
@@ -239,19 +343,27 @@ def reconstruct_trade_from_executions(
         direction = "long" if first_side == "buy" else "short"
 
     entry_side = "buy" if direction == "long" else "sell"
+    reversal_side_label = "short" if direction == "long" else "long"
     mult = to_decimal(contract_multiplier, ONE)
     fx = to_decimal(fx_rate, ONE)
 
-    # FIFO lot tracking for exact realized P&L on partial closes & scaling
     open_lots: list[list[Decimal]] = []  # [remaining_qty, price]
     total_entry_qty = ZERO
     total_entry_notional = ZERO
-    total_exit_qty = ZERO
-    total_exit_notional = ZERO
+    matched_exit_qty = ZERO
+    matched_exit_notional = ZERO
     gross_pnl = ZERO
-    commissions = ZERO
-    fees = ZERO
-    swap_charges = ZERO
+
+    entry_comm = ZERO
+    entry_fee = ZERO
+    entry_swap = ZERO
+    exit_comm = ZERO
+    exit_fee = ZERO
+    exit_swap = ZERO
+
+    reversal_qty = ZERO
+    reversal_notional = ZERO
+    over_exit_detected = False
     last_exit_time: Optional[datetime] = None
 
     for ex in ordered:
@@ -259,9 +371,9 @@ def reconstruct_trade_from_executions(
         role = ex.execution_role.lower().strip() if ex.execution_role else ("entry" if side == entry_side else "exit")
         qty = to_decimal(ex.quantity)
         price = to_decimal(ex.price)
-        commissions += to_decimal(ex.commission)
-        fees += to_decimal(ex.fee)
-        swap_charges += to_decimal(ex.swap)
+        comm = to_decimal(ex.commission)
+        fee = to_decimal(ex.fee)
+        swap = to_decimal(ex.swap)
 
         if qty <= ZERO:
             continue
@@ -270,12 +382,14 @@ def reconstruct_trade_from_executions(
             open_lots.append([qty, price])
             total_entry_qty += qty
             total_entry_notional += qty * price
+            entry_comm += comm
+            entry_fee += fee
+            entry_swap += swap
         else:
-            # Close FIFO against open lots
             remaining_to_close = qty
-            total_exit_qty += qty
-            total_exit_notional += qty * price
             last_exit_time = ex.executed_at
+            qty_matched_here = ZERO
+
             while remaining_to_close > ZERO and open_lots:
                 lot_qty, lot_price = open_lots[0]
                 matched = min(lot_qty, remaining_to_close)
@@ -285,24 +399,58 @@ def reconstruct_trade_from_executions(
                     gross_pnl += (lot_price - price) * matched * mult * fx
                 lot_qty -= matched
                 remaining_to_close -= matched
+                qty_matched_here += matched
+                matched_exit_qty += matched
+                matched_exit_notional += matched * price
                 if lot_qty <= ZERO:
                     open_lots.pop(0)
                 else:
                     open_lots[0][0] = lot_qty
 
+            # Split exit commission proportionally if this fill reverses the position
+            match_ratio = (qty_matched_here / qty) if qty > ZERO else ZERO
+            exit_comm += comm * match_ratio
+            exit_fee += fee * match_ratio
+            exit_swap += swap * match_ratio
+
+            if remaining_to_close > ZERO:
+                over_exit_detected = True
+                reversal_qty += remaining_to_close
+                reversal_notional += remaining_to_close * price
+
     avg_entry = (total_entry_notional / total_entry_qty) if total_entry_qty > ZERO else ordered[0].price
-    avg_exit = (total_exit_notional / total_exit_qty) if total_exit_qty > ZERO else None
+    avg_exit = (matched_exit_notional / matched_exit_qty) if matched_exit_qty > ZERO else None
     open_qty = sum((lot[0] for lot in open_lots), ZERO)
     closed_qty = max(ZERO, total_entry_qty - open_qty)
 
-    # Allocated trading costs for realized vs open
-    total_costs = commissions + fees + swap_charges
+    # Exact proportional entry cost allocation for partial closes
+    entry_alloc_ratio = (closed_qty / total_entry_qty) if total_entry_qty > ZERO else ZERO
+    allocated_comm = entry_comm * entry_alloc_ratio + exit_comm
+    allocated_fee = entry_fee * entry_alloc_ratio + exit_fee
+    allocated_swap = entry_swap * entry_alloc_ratio + exit_swap
+
+    total_comm = entry_comm + exit_comm
+    total_fee = entry_fee + exit_fee
+    total_swap = entry_swap + exit_swap
+    total_costs = total_comm + total_fee + total_swap
+    allocated_costs = allocated_comm + allocated_fee + allocated_swap
+    unallocated_costs = max(ZERO, total_costs - allocated_costs)
+
+    unrealized_pnl = ZERO
+    if open_qty > ZERO and mark_price is not None:
+        mp = to_decimal(mark_price)
+        for lot_qty, lot_price in open_lots:
+            if direction == "long":
+                unrealized_pnl += (mp - lot_price) * lot_qty * mult * fx
+            else:
+                unrealized_pnl += (lot_price - mp) * lot_qty * mult * fx
+
     if closed_qty > ZERO:
         status = "closed" if open_qty == ZERO else "partial"
-        net_pnl = gross_pnl - total_costs
+        net_pnl = gross_pnl - (total_costs if status == "closed" else allocated_costs)
     else:
         status = "open"
-        net_pnl = -total_costs if total_costs > ZERO else ZERO
+        net_pnl = ZERO  # Keep entry costs separated until realized on close
 
     initial_risk: Optional[Decimal] = None
     if stop_loss is not None and total_entry_qty > ZERO:
@@ -318,7 +466,7 @@ def reconstruct_trade_from_executions(
 
     r_multiple: Optional[Decimal] = None
     if initial_risk is not None and initial_risk > ZERO and closed_qty > ZERO:
-        denom = initial_risk if status == "closed" else initial_risk * (closed_qty / total_entry_qty)
+        denom = initial_risk if status == "closed" else initial_risk * entry_alloc_ratio
         if denom > ZERO:
             r_multiple = q4(net_pnl / denom)
 
@@ -339,23 +487,31 @@ def reconstruct_trade_from_executions(
         direction=direction,
         status=status,
         entry_time=ordered[0].executed_at,
-        exit_time=last_exit_time if status == "closed" else last_exit_time,
+        exit_time=last_exit_time,
         entry_price=avg_entry.quantize(Decimal("0.00000001"), rounding=ROUND_HALF_UP),
         exit_price=avg_exit.quantize(Decimal("0.00000001"), rounding=ROUND_HALF_UP) if avg_exit is not None else None,
         total_entry_qty=total_entry_qty,
         closed_qty=closed_qty,
         open_qty=open_qty,
-        commissions=q4(commissions),
-        fees=q4(fees),
-        swap_charges=q4(swap_charges),
+        commissions=q4(total_comm),
+        fees=q4(total_fee),
+        swap_charges=q4(total_swap),
+        allocated_commissions=q4(allocated_comm),
+        allocated_fees=q4(allocated_fee),
+        allocated_swap=q4(allocated_swap),
+        unallocated_costs=q4(unallocated_costs),
         gross_pnl=q4(gross_pnl),
         net_pnl=q4(net_pnl),
-        unrealized_pnl=ZERO,
+        unrealized_pnl=q4(unrealized_pnl),
         roi_percent=roi_percent,
         initial_risk=q4(initial_risk) if initial_risk is not None else None,
         planned_rr=planned_rr,
         r_multiple=r_multiple,
         holding_duration_seconds=holding_duration_seconds,
+        over_exit_detected=over_exit_detected,
+        reversal_qty=reversal_qty,
+        reversal_side=reversal_side_label if over_exit_detected else None,
+        reversal_avg_price=(reversal_notional / reversal_qty).quantize(Decimal("0.00000001"), rounding=ROUND_HALF_UP) if reversal_qty > ZERO else None,
     )
 
 
@@ -388,20 +544,53 @@ class CashFlowRecord:
     amount: Decimal
 
 
+def reconcile_account_balance(
+    initial_balance: Decimal,
+    recorded_balance: Decimal,
+    trades: Sequence[TradeRecord],
+    cash_flows: Sequence[CashFlowRecord] = (),
+) -> dict:
+    """Verify exact mathematical reconciliation between initial balance, cash flows,
+    realized P&L, unrealized P&L, and recorded current balance."""
+    init = to_decimal(initial_balance)
+    rec = to_decimal(recorded_balance)
+    net_cf = ZERO
+    for cf in cash_flows:
+        amt = to_decimal(cf.amount)
+        if cf.tx_type in ("withdrawal", "fee") and amt > ZERO:
+            amt = -amt
+        net_cf += amt
+    realized_net = sum((to_decimal(t.net_pnl) for t in trades if t.status in ("closed", "partial")), ZERO)
+    unrealized = sum((to_decimal(t.unrealized_pnl) for t in trades if t.status in ("open", "partial")), ZERO)
+    expected = q2(init + net_cf + realized_net)
+    delta = q2(rec - expected)
+    return {
+        "initial_balance": safe_float(q2(init), 2),
+        "net_cash_flows": safe_float(q2(net_cf), 2),
+        "realized_net_pnl": safe_float(q2(realized_net), 2),
+        "unrealized_pnl": safe_float(q2(unrealized), 2),
+        "expected_balance": safe_float(expected, 2),
+        "recorded_balance": safe_float(q2(rec), 2),
+        "equity_with_unrealized": safe_float(q2(expected + unrealized), 2),
+        "discrepancy": safe_float(delta, 2),
+        "is_reconciled": abs(delta) <= Decimal("0.01"),
+    }
+
+
 def compute_portfolio_metrics(
     trades: Sequence[TradeRecord],
     initial_balance: Decimal = ZERO,
     cash_flows: Sequence[CashFlowRecord] = (),
     breakeven_threshold: Decimal = Decimal("0.01"),
+    display_tz: str = "UTC",
 ) -> dict:
-    """Calculate comprehensive portfolio, risk, streak, and equity-curve metrics."""
+    """Calculate comprehensive, cash-flow-neutral portfolio, risk, streak, and equity metrics."""
     be_thresh = abs(to_decimal(breakeven_threshold, Decimal("0.01")))
     init_bal = to_decimal(initial_balance)
 
     closed = [t for t in trades if t.status in ("closed", "partial")]
     open_trades = [t for t in trades if t.status == "open"]
 
-    # Sort closed chronologically by exit_time (fallback entry_time)
     def _sort_key(t: TradeRecord) -> datetime:
         dt = t.exit_time or t.entry_time
         return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
@@ -460,7 +649,7 @@ def compute_portfolio_metrics(
     if gross_loss_abs > ZERO:
         profit_factor = q2(gross_profit / gross_loss_abs)
     elif gross_profit > ZERO:
-        profit_factor = None  # infinite / no losses yet
+        profit_factor = None
 
     avg_win = q2(gross_profit / Decimal(win_count)) if win_count > 0 else ZERO
     avg_loss = q2(-(gross_loss_abs / Decimal(loss_count))) if loss_count > 0 else ZERO
@@ -473,11 +662,11 @@ def compute_portfolio_metrics(
     total_r = q2(sum(r_values, ZERO)) if r_values else None
     avg_duration_sec = int(sum(durations) / len(durations)) if durations else 0
 
-    # Daily aggregation
+    # Timezone-aware daily aggregation
     daily_map: dict[str, dict] = defaultdict(lambda: {"net_pnl": ZERO, "gross_pnl": ZERO, "trades": 0, "wins": 0, "losses": 0})
     for t in closed_sorted:
-        dt = _sort_key(t)
-        day_key = dt.date().isoformat()
+        dt_local = _to_tz(_sort_key(t), display_tz)
+        day_key = dt_local.date().isoformat()
         daily_map[day_key]["net_pnl"] += to_decimal(t.net_pnl)
         daily_map[day_key]["gross_pnl"] += to_decimal(t.gross_pnl)
         daily_map[day_key]["trades"] += 1
@@ -499,7 +688,7 @@ def compute_portfolio_metrics(
         best_day = {"date": best_k, "net_pnl": safe_float(best_v["net_pnl"], 2), "trades": best_v["trades"]}
         worst_day = {"date": worst_k, "net_pnl": safe_float(worst_v["net_pnl"], 2), "trades": worst_v["trades"]}
 
-    # Streaks (closed trades)
+    # Streaks
     max_win_streak = 0
     max_loss_streak = 0
     cur_win = 0
@@ -518,16 +707,10 @@ def compute_portfolio_metrics(
             cur_win = 0
             cur_loss = 0
 
-    current_streak_type = "none"
-    current_streak_count = 0
-    if cur_win > 0:
-        current_streak_type = "win"
-        current_streak_count = cur_win
-    elif cur_loss > 0:
-        current_streak_type = "loss"
-        current_streak_count = cur_loss
+    current_streak_type = "win" if cur_win > 0 else ("loss" if cur_loss > 0 else "none")
+    current_streak_count = cur_win if cur_win > 0 else (cur_loss if cur_loss > 0 else 0)
 
-    # Cash flow adjustment & Equity curve
+    # Cash-flow-neutral equity & unitized NAV (Time-Weighted Return)
     events: list[tuple[datetime, int, str, Decimal, str]] = []
     for cf in cash_flows:
         dt = cf.occurred_at if cf.occurred_at.tzinfo else cf.occurred_at.replace(tzinfo=timezone.utc)
@@ -542,40 +725,63 @@ def compute_portfolio_metrics(
 
     equity = init_bal
     cum_pnl = ZERO
-    peak_equity = equity
+    peak_cum_pnl = ZERO
     max_drawdown = ZERO
-    max_drawdown_pct = ZERO
     drawdowns: list[Decimal] = []
 
+    # Unitized NAV: avoids withdrawals ever looking like trading drawdowns!
+    units = init_bal if init_bal > ZERO else ZERO
+    nav = ONE
+    peak_nav = ONE
+    max_drawdown_pct = ZERO
+
     equity_curve: list[dict] = []
-    daily_equity_end: dict[str, Decimal] = {}
     daily_cash_flow: dict[str, Decimal] = defaultdict(lambda: ZERO)
 
     for dt, _order, kind, amount, label in events:
-        equity += amount
-        if kind == "trade":
-            cum_pnl += amount
+        local_day = _to_tz(dt, display_tz).date().isoformat()
+        if kind == "cash_flow":
+            equity += amount
+            daily_cash_flow[local_day] += amount
+            if nav > ZERO:
+                units += amount / nav
+                if units < ZERO:
+                    units = ZERO
         else:
-            daily_cash_flow[dt.date().isoformat()] += amount
+            equity += amount
+            cum_pnl += amount
+            if units > ZERO:
+                nav = max(ZERO, equity / units)
+            elif init_bal == ZERO:
+                # Account with 0 initial balance fallback
+                nav = ONE
 
-        if equity > peak_equity:
-            peak_equity = equity
-        dd = peak_equity - equity
-        dd_pct = (dd / peak_equity * HUNDRED) if peak_equity > ZERO else ZERO
+        # Cash-flow-neutral dollar drawdown measured on cumulative trading P&L
+        if cum_pnl > peak_cum_pnl:
+            peak_cum_pnl = cum_pnl
+        dd = peak_cum_pnl - cum_pnl
         if dd > max_drawdown:
             max_drawdown = dd
-        if dd_pct > max_drawdown_pct:
-            max_drawdown_pct = dd_pct
         if dd > ZERO:
             drawdowns.append(dd)
 
-        day_str = dt.date().isoformat()
-        daily_equity_end[day_str] = equity
+        # Cash-flow-neutral % drawdown measured on unitized NAV
+        if nav > peak_nav:
+            peak_nav = nav
+        if units > ZERO and peak_nav > ZERO:
+            dd_pct = ((peak_nav - nav) / peak_nav) * HUNDRED
+        else:
+            # Fallback if no capital base exists
+            dd_pct = ZERO
+        if dd_pct > max_drawdown_pct:
+            max_drawdown_pct = dd_pct
+
         equity_curve.append({
             "timestamp": dt.isoformat(),
-            "date": day_str,
+            "date": local_day,
             "equity": safe_float(equity, 2),
             "cumulative_pnl": safe_float(cum_pnl, 2),
+            "nav_index": safe_float(nav, 4),
             "drawdown": safe_float(-dd, 2),
             "drawdown_pct": safe_float(-dd_pct, 2),
             "event_type": kind,
@@ -583,17 +789,18 @@ def compute_portfolio_metrics(
         })
 
     avg_drawdown = q2(sum(drawdowns, ZERO) / Decimal(len(drawdowns))) if drawdowns else ZERO
+    twr_return_pct = safe_float((nav - ONE) * HUNDRED, 2) if units > ZERO else None
 
-    # Daily equity returns for Sharpe & Sortino (excluding cash-flow distortion)
+    # Modified Dietz daily returns for cash-flow-adjusted Sharpe & Sortino
     sorted_days = sorted(daily_map.keys())
     daily_returns: list[float] = []
     running_eq = float(init_bal)
     for d in sorted_days:
         day_pnl = float(daily_map[d]["net_pnl"])
         cf = float(daily_cash_flow.get(d, ZERO))
-        base = running_eq + cf * 0.5
-        if base > 0:
-            daily_returns.append(day_pnl / base)
+        denom = running_eq + (cf * 0.5)
+        if denom > 0:
+            daily_returns.append(day_pnl / denom)
         running_eq += day_pnl + cf
 
     sharpe_ratio: Optional[float] = None
@@ -604,12 +811,11 @@ def compute_portfolio_metrics(
         std = sqrt(var)
         if std > 0:
             sharpe_ratio = round((mean_r / std) * sqrt(252), 2)
-        downside = [r for r in daily_returns if r < 0]
-        if downside:
-            down_var = sum(r ** 2 for r in downside) / len(daily_returns)
-            down_std = sqrt(down_var)
-            if down_std > 0:
-                sortino_ratio = round((mean_r / down_std) * sqrt(252), 2)
+        downside = [min(0.0, r) for r in daily_returns]
+        down_var = sum(r ** 2 for r in downside) / len(daily_returns)
+        down_std = sqrt(down_var)
+        if down_std > 0:
+            sortino_ratio = round((mean_r / down_std) * sqrt(252), 2)
 
     daily_pnl_series = [
         {
@@ -623,7 +829,6 @@ def compute_portfolio_metrics(
         for d in sorted_days
     ]
 
-    # Monthly performance
     monthly_map: dict[str, dict] = defaultdict(lambda: {"net_pnl": ZERO, "trades": 0, "wins": 0})
     for d in sorted_days:
         m = d[:7]
@@ -640,7 +845,6 @@ def compute_portfolio_metrics(
         for m, v in sorted(monthly_map.items())
     ]
 
-    # Largest win/loss
     largest_win = max((to_decimal(t.net_pnl) for t in winners), default=ZERO)
     largest_loss = min((to_decimal(t.net_pnl) for t in losers), default=ZERO)
     total_unrealized = sum((to_decimal(t.unrealized_pnl) for t in open_trades), ZERO)
@@ -679,6 +883,7 @@ def compute_portfolio_metrics(
         "total_costs": safe_float(commissions_total + fees_total + swap_total, 2) or 0.0,
         "initial_balance": safe_float(init_bal, 2) or 0.0,
         "current_balance": safe_float(equity, 2) or 0.0,
+        "twr_return_pct": twr_return_pct,
         "max_drawdown": safe_float(max_drawdown, 2) or 0.0,
         "max_drawdown_pct": safe_float(max_drawdown_pct, 2) or 0.0,
         "avg_drawdown": safe_float(avg_drawdown, 2) or 0.0,
@@ -694,11 +899,11 @@ def compute_portfolio_metrics(
         "equity_curve": equity_curve,
         "daily_pnl": daily_pnl_series,
         "monthly_performance": monthly_series,
+        "display_timezone": display_tz,
     }
 
 
 def compute_radar_scores(metrics: dict, adherence_pct: Optional[float] = None) -> list[dict]:
-    """Normalize key trading dimensions to 0-100 scores for the performance radar chart."""
     win_rate = float(metrics.get("win_rate") or 0)
     pf = metrics.get("profit_factor")
     pf_score = 100.0 if metrics.get("profit_factor_infinite") else min(100.0, max(0.0, float(pf or 0) / 3.0 * 100.0))

@@ -1,20 +1,32 @@
-"""Backtesting & Historical Simulation Engine API (strictly separated from real trades)."""
+"""Advanced Backtesting & Historical Simulation Engine API (Phase 5).
+
+Upgrades:
+- Immutable candle dataset snapshot per session (stored under `data_source='bt_snap:<id>'`,
+  strictly owned by `user.id`, deleted when session is deleted).
+- Contract multipliers per asset class & margin / buying-power check.
+- Pending order cancellation (`DELETE /sessions/{id}/orders/{order_id}`).
+- Partial position closing (`close_quantity` on `/close`).
+- Gap-aware Stop-Loss execution (`bar_open` passed to `evaluate_sl_tp_on_bar`).
+- Strictly separated from real trading records.
+"""
 from __future__ import annotations
 
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.api.v1.replay import _candle_to_chart_dict, ensure_candles
 from app.core.database import get_db
 from app.core.deps import get_current_user
-from app.models.entities import BacktestingSession, SimulatedOrder, SimulatedTrade, User
+from app.models.entities import BacktestingSession, MarketCandle, SimulatedOrder, SimulatedTrade, User
 from app.services.backtest_engine import (
+    DEFAULT_MULTIPLIERS,
     apply_fill_friction,
+    check_margin_available,
     compute_simulated_pnl,
     evaluate_pending_order_on_bar,
     evaluate_sl_tp_on_bar,
@@ -50,10 +62,15 @@ class SimOrderCreate(BaseModel):
     stop_price: Optional[float] = None
     stop_loss: Optional[float] = None
     take_profit: Optional[float] = None
+    leverage: float = Field(default=10.0, ge=1.0, le=100.0)
 
 
 class StepRequest(BaseModel):
     bars: int = Field(default=1, ge=1, le=50)
+
+
+class CloseSimTradeRequest(BaseModel):
+    close_quantity: Optional[float] = Field(default=None, gt=0)
 
 
 class ModifySimTradeRequest(BaseModel):
@@ -62,12 +79,62 @@ class ModifySimTradeRequest(BaseModel):
     notes: Optional[str] = None
 
 
+def _snap_source(session_id: str) -> str:
+    return f"bt_snap:{session_id[:12]}"
+
+
+def _get_session_candles(db: Session, s: BacktestingSession, user_id: str) -> list[MarketCandle]:
+    snap_src = _snap_source(s.id)
+    snaps = (
+        db.query(MarketCandle)
+        .filter(
+            MarketCandle.symbol == s.symbol,
+            MarketCandle.timeframe == s.timeframe,
+            MarketCandle.data_source == snap_src,
+            MarketCandle.owner_user_id == user_id,
+        )
+        .order_by(MarketCandle.timestamp.asc())
+        .all()
+    )
+    if snaps:
+        return snaps
+    # Legacy fallback for sessions created before snapshot upgrade
+    eff_source = f"csv_upload:{user_id[:8]}" if s.data_source == "csv_upload" else s.data_source
+    return ensure_candles(db, s.symbol, s.timeframe, eff_source, count=max(s.total_bars, 200), owner_user_id=user_id)
+
+
+def _freeze_snapshot(db: Session, session_id: str, user_id: str, source_candles: list[MarketCandle]) -> None:
+    snap_src = _snap_source(session_id)
+    objs = [
+        MarketCandle(
+            symbol=c.symbol,
+            timeframe=c.timeframe,
+            timestamp=c.timestamp,
+            open=c.open,
+            high=c.high,
+            low=c.low,
+            close=c.close,
+            volume=c.volume,
+            data_source=snap_src,
+            owner_user_id=user_id,
+        )
+        for c in source_candles
+    ]
+    db.add_all(objs)
+    db.flush()
+
+
+def _multiplier_for(s: BacktestingSession) -> Decimal:
+    return DEFAULT_MULTIPLIERS.get(s.asset_class, Decimal("1"))
+
+
 def _session_state(db: Session, s: BacktestingSession, user_id: str) -> dict:
-    candles = ensure_candles(db, s.symbol, s.timeframe, s.data_source, count=max(s.total_bars, 200))
+    candles = _get_session_candles(db, s, user_id)
     if candles and s.total_bars != len(candles):
         s.total_bars = len(candles)
         db.flush()
 
+    mult = _multiplier_for(s)
     visible_idx = min(max(1, s.current_bar_index), len(candles)) if candles else 0
     # ANTI-LOOK-AHEAD: strictly slice to <= visible_idx
     visible_candles = [_candle_to_chart_dict(c) for c in candles[:visible_idx]]
@@ -102,7 +169,6 @@ def _session_state(db: Session, s: BacktestingSession, user_id: str) -> dict:
     ]
     metrics = compute_portfolio_metrics(closed_records, initial_balance=to_decimal(s.initial_balance))
 
-    # Unrealized P&L for open simulated trades at current visible bar close
     unrealized = Decimal("0")
     cur_close = to_decimal(last_bar.close) if last_bar else Decimal("0")
     serialized_trades = []
@@ -110,7 +176,7 @@ def _session_state(db: Session, s: BacktestingSession, user_id: str) -> dict:
         upnl = Decimal("0")
         if t.status == "open" and last_bar:
             diff = (cur_close - to_decimal(t.entry_price)) if t.direction == "long" else (to_decimal(t.entry_price) - cur_close)
-            upnl = diff * to_decimal(t.quantity)
+            upnl = diff * to_decimal(t.quantity) * mult
             unrealized += upnl
         serialized_trades.append({
             "id": t.id,
@@ -124,6 +190,7 @@ def _session_state(db: Session, s: BacktestingSession, user_id: str) -> dict:
             "entry_time": t.entry_time.isoformat() if t.entry_time else None,
             "exit_time": t.exit_time.isoformat() if t.exit_time else None,
             "commission": safe_float(t.commission, 2),
+            "slippage_cost": safe_float(t.slippage_cost, 2),
             "gross_pnl": safe_float(t.gross_pnl, 2),
             "net_pnl": safe_float(t.net_pnl, 2),
             "unrealized_pnl": safe_float(upnl, 2),
@@ -139,9 +206,11 @@ def _session_state(db: Session, s: BacktestingSession, user_id: str) -> dict:
             "name": s.name,
             "symbol": s.symbol,
             "asset_class": s.asset_class,
+            "contract_multiplier": float(mult),
             "timeframe": s.timeframe,
             "data_source": s.data_source,
             "is_synthetic": s.data_source == "synthetic_demo",
+            "dataset_immutable": True,
             "initial_balance": safe_float(s.initial_balance, 2),
             "current_balance": safe_float(s.current_balance, 2),
             "equity_with_unrealized": safe_float(to_decimal(s.current_balance) + unrealized, 2),
@@ -183,8 +252,8 @@ def _session_state(db: Session, s: BacktestingSession, user_id: str) -> dict:
         "trades": serialized_trades,
         "metrics": metrics,
         "simulation_policy": (
-            "Anti-look-ahead enforced: chart & order engine only observe candles <= current_bar_index. "
-            f"Ambiguous same-bar SL/TP policy: {s.fill_policy}."
+            "Anti-look-ahead enforced on immutable session snapshot. Gap-aware SL active. "
+            f"Multiplier: {float(mult)}x. Ambiguous same-bar SL/TP policy: {s.fill_policy}."
         ),
     }
 
@@ -194,7 +263,7 @@ def list_sessions(user: User = Depends(get_current_user), db: Session = Depends(
     rows = db.query(BacktestingSession).filter(BacktestingSession.user_id == user.id).order_by(BacktestingSession.updated_at.desc()).all()
     out = []
     for s in rows:
-        trades = db.query(SimulatedTrade).filter(SimulatedTrade.session_id == s.id).all()
+        trades = db.query(SimulatedTrade).filter(SimulatedTrade.session_id == s.id, SimulatedTrade.user_id == user.id).all()
         closed = [t for t in trades if t.status == "closed"]
         wins = sum(1 for t in closed if to_decimal(t.net_pnl) > 0)
         net = sum((to_decimal(t.net_pnl) for t in closed), Decimal("0"))
@@ -202,6 +271,7 @@ def list_sessions(user: User = Depends(get_current_user), db: Session = Depends(
             "id": s.id,
             "name": s.name,
             "symbol": s.symbol,
+            "asset_class": s.asset_class,
             "timeframe": s.timeframe,
             "data_source": s.data_source,
             "initial_balance": safe_float(s.initial_balance, 2),
@@ -220,11 +290,15 @@ def list_sessions(user: User = Depends(get_current_user), db: Session = Depends(
 @router.post("/sessions", status_code=status.HTTP_201_CREATED)
 def create_session(payload: SessionCreate, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     sym = payload.symbol.upper().strip()
-    candles = ensure_candles(db, sym, payload.timeframe, payload.data_source, count=payload.total_bars, base_price=payload.base_price)
+    eff_source = f"csv_upload:{user.id[:8]}" if payload.data_source == "csv_upload" else payload.data_source
+    candles = ensure_candles(
+        db, sym, payload.timeframe, eff_source,
+        count=payload.total_bars, base_price=payload.base_price, owner_user_id=user.id,
+    )
     if not candles:
         raise HTTPException(
             status_code=400,
-            detail=f"No candles found for {sym} ({payload.timeframe}, source={payload.data_source}). Upload OHLCV CSV or choose synthetic_demo.",
+            detail=f"No candles found for {sym} ({payload.timeframe}, source={payload.data_source}). Upload OHLCV CSV, fetch market data, or choose synthetic_demo.",
         )
     s = BacktestingSession(
         user_id=user.id,
@@ -246,6 +320,8 @@ def create_session(payload: SessionCreate, user: User = Depends(get_current_user
         notes=payload.notes,
     )
     db.add(s)
+    db.flush()
+    _freeze_snapshot(db, s.id, user.id, candles)
     db.commit()
     db.refresh(s)
     return _session_state(db, s, user.id)
@@ -269,10 +345,25 @@ def place_order(
     s = db.query(BacktestingSession).filter(BacktestingSession.id == session_id, BacktestingSession.user_id == user.id).first()
     if not s:
         raise HTTPException(status_code=404, detail="Session not found.")
-    candles = ensure_candles(db, s.symbol, s.timeframe, s.data_source, count=max(s.total_bars, 200))
+    candles = _get_session_candles(db, s, user.id)
     if not candles or s.current_bar_index < 1:
         raise HTTPException(status_code=400, detail="No active candle available.")
     bar = candles[min(s.current_bar_index - 1, len(candles) - 1)]
+
+    mult = _multiplier_for(s)
+    ref_px = to_decimal(payload.limit_price or payload.stop_price or bar.close)
+    ok_margin, req_margin = check_margin_available(
+        available_balance=to_decimal(s.current_balance),
+        price=ref_px,
+        quantity=to_decimal(payload.quantity),
+        multiplier=mult,
+        leverage=to_decimal(payload.leverage),
+    )
+    if not ok_margin:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Insufficient margin: required ${float(req_margin):,.2f}, available ${float(s.current_balance):,.2f} (leverage {payload.leverage}x).",
+        )
 
     order = SimulatedOrder(
         user_id=user.id,
@@ -308,13 +399,35 @@ def place_order(
             take_profit=order.take_profit,
             entry_time=bar.timestamp,
             entry_bar_index=s.current_bar_index - 1,
-            slippage_cost=slip_unit * to_decimal(payload.quantity),
+            slippage_cost=slip_unit * to_decimal(payload.quantity) * mult,
             status="open",
         )
         db.add(sim_t)
 
     db.commit()
     return _session_state(db, s, user.id)
+
+
+@router.delete("/sessions/{session_id}/orders/{order_id}")
+def cancel_pending_order(
+    session_id: str,
+    order_id: str,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    order = (
+        db.query(SimulatedOrder)
+        .filter(SimulatedOrder.id == order_id, SimulatedOrder.session_id == session_id, SimulatedOrder.user_id == user.id)
+        .first()
+    )
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found.")
+    if order.status != "pending":
+        raise HTTPException(status_code=400, detail=f"Cannot cancel order with status '{order.status}'.")
+    order.status = "cancelled"
+    db.commit()
+    s = db.query(BacktestingSession).filter(BacktestingSession.id == session_id, BacktestingSession.user_id == user.id).first()
+    return _session_state(db, s, user.id)  # type: ignore[arg-type]
 
 
 @router.post("/sessions/{session_id}/step")
@@ -327,7 +440,8 @@ def step_session(
     s = db.query(BacktestingSession).filter(BacktestingSession.id == session_id, BacktestingSession.user_id == user.id).first()
     if not s:
         raise HTTPException(status_code=404, detail="Session not found.")
-    candles = ensure_candles(db, s.symbol, s.timeframe, s.data_source, count=max(s.total_bars, 200))
+    candles = _get_session_candles(db, s, user.id)
+    mult = _multiplier_for(s)
 
     for _ in range(payload.bars):
         if s.current_bar_index >= len(candles):
@@ -336,10 +450,9 @@ def step_session(
         bar = candles[s.current_bar_index]
         s.current_bar_index += 1
 
-        # 1. Check pending limit/stop orders against the new bar
         pending = (
             db.query(SimulatedOrder)
-            .filter(SimulatedOrder.session_id == s.id, SimulatedOrder.status == "pending")
+            .filter(SimulatedOrder.session_id == s.id, SimulatedOrder.user_id == user.id, SimulatedOrder.status == "pending")
             .all()
         )
         for o in pending:
@@ -364,21 +477,21 @@ def step_session(
                     take_profit=o.take_profit,
                     entry_time=bar.timestamp,
                     entry_bar_index=s.current_bar_index - 1,
-                    slippage_cost=slip_unit * to_decimal(o.quantity),
+                    slippage_cost=slip_unit * to_decimal(o.quantity) * mult,
                     status="open",
                 ))
         db.flush()
 
-        # 2. Evaluate SL/TP on open positions
         open_trades = (
             db.query(SimulatedTrade)
-            .filter(SimulatedTrade.session_id == s.id, SimulatedTrade.status == "open")
+            .filter(SimulatedTrade.session_id == s.id, SimulatedTrade.user_id == user.id, SimulatedTrade.status == "open")
             .all()
         )
         for t in open_trades:
             exit_p, reason = evaluate_sl_tp_on_bar(
                 t.direction, t.stop_loss, t.take_profit,
                 to_decimal(bar.high), to_decimal(bar.low), s.fill_policy,
+                bar_open=to_decimal(bar.open),
             )
             if exit_p is not None and reason:
                 close_side = "sell" if t.direction == "long" else "buy"
@@ -386,7 +499,8 @@ def step_session(
                 pnl = compute_simulated_pnl(
                     t.direction, to_decimal(t.entry_price), adj_exit, to_decimal(t.quantity),
                     to_decimal(s.commission_per_unit), t.stop_loss,
-                    slippage_cost=to_decimal(t.slippage_cost) + slip_unit * to_decimal(t.quantity),
+                    slippage_cost=to_decimal(t.slippage_cost) + slip_unit * to_decimal(t.quantity) * mult,
+                    contract_multiplier=mult,
                 )
                 t.exit_price = adj_exit
                 t.exit_time = bar.timestamp
@@ -408,6 +522,7 @@ def step_session(
 def close_simulated_trade(
     session_id: str,
     trade_id: str,
+    payload: Optional[CloseSimTradeRequest] = None,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -417,26 +532,73 @@ def close_simulated_trade(
         raise HTTPException(status_code=404, detail="Session or simulated trade not found.")
     if t.status != "open":
         raise HTTPException(status_code=400, detail="Trade is already closed.")
-    candles = ensure_candles(db, s.symbol, s.timeframe, s.data_source, count=max(s.total_bars, 200))
+
+    candles = _get_session_candles(db, s, user.id)
     bar = candles[min(s.current_bar_index - 1, len(candles) - 1)]
+    mult = _multiplier_for(s)
+    orig_qty = to_decimal(t.quantity)
+    close_qty = to_decimal(payload.close_quantity) if (payload and payload.close_quantity) else orig_qty
+    if close_qty > orig_qty:
+        raise HTTPException(status_code=400, detail="close_quantity exceeds open position quantity.")
+
     close_side = "sell" if t.direction == "long" else "buy"
     adj_exit, slip_unit = apply_fill_friction(to_decimal(bar.close), close_side, s.spread_bps, s.slippage_bps)
-    pnl = compute_simulated_pnl(
-        t.direction, to_decimal(t.entry_price), adj_exit, to_decimal(t.quantity),
-        to_decimal(s.commission_per_unit), t.stop_loss,
-        slippage_cost=to_decimal(t.slippage_cost) + slip_unit * to_decimal(t.quantity),
-    )
-    t.exit_price = adj_exit
-    t.exit_time = bar.timestamp
-    t.exit_bar_index = s.current_bar_index - 1
-    t.commission = pnl["commission"]  # type: ignore[assignment]
-    t.slippage_cost = pnl["slippage_cost"]  # type: ignore[assignment]
-    t.gross_pnl = pnl["gross_pnl"]  # type: ignore[assignment]
-    t.net_pnl = pnl["net_pnl"]  # type: ignore[assignment]
-    t.r_multiple = pnl["r_multiple"]
-    t.exit_reason = "manual"
-    t.status = "closed"
-    s.current_balance = to_decimal(s.current_balance) + to_decimal(pnl["net_pnl"])
+
+    if close_qty < orig_qty:
+        # Partial close: spawn closed slice & keep remainder open
+        ratio = close_qty / orig_qty
+        pnl = compute_simulated_pnl(
+            t.direction, to_decimal(t.entry_price), adj_exit, close_qty,
+            to_decimal(s.commission_per_unit), t.stop_loss,
+            slippage_cost=to_decimal(t.slippage_cost) * ratio + slip_unit * close_qty * mult,
+            contract_multiplier=mult,
+        )
+        closed_slice = SimulatedTrade(
+            user_id=user.id,
+            session_id=s.id,
+            symbol=t.symbol,
+            direction=t.direction,
+            quantity=close_qty,
+            entry_price=t.entry_price,
+            exit_price=adj_exit,
+            stop_loss=t.stop_loss,
+            take_profit=t.take_profit,
+            entry_time=t.entry_time,
+            exit_time=bar.timestamp,
+            entry_bar_index=t.entry_bar_index,
+            exit_bar_index=s.current_bar_index - 1,
+            commission=pnl["commission"],  # type: ignore[arg-type]
+            slippage_cost=pnl["slippage_cost"],  # type: ignore[arg-type]
+            gross_pnl=pnl["gross_pnl"],  # type: ignore[arg-type]
+            net_pnl=pnl["net_pnl"],  # type: ignore[arg-type]
+            r_multiple=pnl["r_multiple"],
+            exit_reason="partial_close",
+            status="closed",
+            notes=t.notes,
+        )
+        t.quantity = orig_qty - close_qty
+        t.slippage_cost = to_decimal(t.slippage_cost) * (Decimal("1") - ratio)
+        db.add(closed_slice)
+        s.current_balance = to_decimal(s.current_balance) + to_decimal(pnl["net_pnl"])
+    else:
+        pnl = compute_simulated_pnl(
+            t.direction, to_decimal(t.entry_price), adj_exit, orig_qty,
+            to_decimal(s.commission_per_unit), t.stop_loss,
+            slippage_cost=to_decimal(t.slippage_cost) + slip_unit * orig_qty * mult,
+            contract_multiplier=mult,
+        )
+        t.exit_price = adj_exit
+        t.exit_time = bar.timestamp
+        t.exit_bar_index = s.current_bar_index - 1
+        t.commission = pnl["commission"]  # type: ignore[assignment]
+        t.slippage_cost = pnl["slippage_cost"]  # type: ignore[assignment]
+        t.gross_pnl = pnl["gross_pnl"]  # type: ignore[assignment]
+        t.net_pnl = pnl["net_pnl"]  # type: ignore[assignment]
+        t.r_multiple = pnl["r_multiple"]
+        t.exit_reason = "manual"
+        t.status = "closed"
+        s.current_balance = to_decimal(s.current_balance) + to_decimal(pnl["net_pnl"])
+
     db.commit()
     return _session_state(db, s, user.id)
 
@@ -458,7 +620,7 @@ def modify_simulated_trade(
         else:
             setattr(t, k, v)
     db.commit()
-    s = db.query(BacktestingSession).filter(BacktestingSession.id == session_id).first()
+    s = db.query(BacktestingSession).filter(BacktestingSession.id == session_id, BacktestingSession.user_id == user.id).first()
     return _session_state(db, s, user.id)  # type: ignore[arg-type]
 
 
@@ -467,6 +629,11 @@ def delete_session(session_id: str, user: User = Depends(get_current_user), db: 
     s = db.query(BacktestingSession).filter(BacktestingSession.id == session_id, BacktestingSession.user_id == user.id).first()
     if not s:
         raise HTTPException(status_code=404, detail="Session not found.")
+    # Clean up immutable snapshot candles owned by this user
+    db.query(MarketCandle).filter(
+        MarketCandle.data_source == _snap_source(s.id),
+        MarketCandle.owner_user_id == user.id,
+    ).delete(synchronize_session=False)
     db.delete(s)
     db.commit()
     return {"ok": True}
@@ -501,6 +668,7 @@ def backtesting_analytics(user: User = Depends(get_current_user), db: Session = 
                 "id": s.id,
                 "name": s.name,
                 "symbol": s.symbol,
+                "asset_class": s.asset_class,
                 "timeframe": s.timeframe,
                 "data_source": s.data_source,
                 "initial_balance": safe_float(s.initial_balance, 2),

@@ -94,7 +94,14 @@ def dashboard_summary(
     trades = q.options(joinedload(Trade.tag_links).joinedload(TradeTag.tag)).order_by(Trade.entry_time.desc()).all()
     init_bal, flows = get_initial_balance_and_flows(db, user.id, account_id)
     be_thresh = to_decimal(user.preferences.breakeven_threshold if user.preferences else Decimal("0.01"))
-    metrics = compute_portfolio_metrics(trades_to_records(trades), init_bal, flows, breakeven_threshold=be_thresh)
+    display_tz = user.preferences.timezone if user.preferences else "UTC"
+    metrics = compute_portfolio_metrics(
+        trades_to_records(trades),
+        init_bal,
+        flows,
+        breakeven_threshold=be_thresh,
+        display_tz=display_tz,
+    )
 
     # Rule adherence for radar
     trade_ids = [t.id for t in trades]

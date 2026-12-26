@@ -160,7 +160,15 @@ function ReplayInner() {
 
       <Card>
         <CardHeader>
-          <CardTitle>{replay?.trade ? `${replay.trade.symbol} (${replay.trade.direction.toUpperCase()})` : "Select a trade"}</CardTitle>
+          <div className="flex items-center gap-3 flex-wrap">
+            <CardTitle>{replay?.trade ? `${replay.trade.symbol} (${replay.trade.direction.toUpperCase()})` : "Select a trade"}</CardTitle>
+            {replay?.mfe_mae?.mfe !== null && replay?.mfe_mae?.mfe !== undefined && (
+              <Badge variant="profit">MFE ${replay.mfe_mae.mfe}</Badge>
+            )}
+            {replay?.mfe_mae?.mae !== null && replay?.mfe_mae?.mae !== undefined && (
+              <Badge variant="loss">MAE ${replay.mfe_mae.mae}</Badge>
+            )}
+          </div>
           <span className="text-[11px] font-mono text-muted">Bar {barIdx} / {allCandles.length}</span>
         </CardHeader>
         <CardContent className="space-y-3">
