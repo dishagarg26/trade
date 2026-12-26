@@ -1,0 +1,309 @@
+"""Shared API v1 helpers: strict user-scoped queries, serializers, balance recalculation."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from decimal import Decimal
+from typing import Optional
+
+from sqlalchemy import and_, or_
+from sqlalchemy.orm import Session
+
+from app.core.cache import cache
+from app.models.entities import (
+    AccountTransaction,
+    Strategy,
+    Tag,
+    Trade,
+    TradeExecution,
+    TradeRuleResult,
+    TradeTag,
+    TradingAccount,
+)
+from app.services.math_engine import (
+    CashFlowRecord,
+    ExecutionInput,
+    TradeRecord,
+    reconstruct_trade_from_executions,
+    safe_float,
+    to_decimal,
+)
+
+
+def invalidate_user_cache(user_id: str) -> None:
+    cache.delete_prefix(f"dash:{user_id}:")
+    cache.delete_prefix(f"rep:{user_id}:")
+
+
+def recalculate_account_balance(db: Session, account_id: str, user_id: str) -> Decimal:
+    account = (
+        db.query(TradingAccount)
+        .filter(TradingAccount.id == account_id, TradingAccount.user_id == user_id)
+        .first()
+    )
+    if not account:
+        return Decimal("0")
+    txs = db.query(AccountTransaction).filter(AccountTransaction.account_id == account_id).all()
+    cf_total = Decimal("0")
+    for tx in txs:
+        amt = to_decimal(tx.amount)
+        if tx.tx_type in ("withdrawal", "fee") and amt > 0:
+            amt = -amt
+        cf_total += amt
+    trades = (
+        db.query(Trade)
+        .filter(Trade.account_id == account_id, Trade.user_id == user_id)
+        .all()
+    )
+    realized = sum((to_decimal(t.net_pnl) for t in trades if t.status in ("closed", "partial")), Decimal("0"))
+    account.current_balance = to_decimal(account.initial_balance) + cf_total + realized
+    db.flush()
+    return account.current_balance
+
+
+def serialize_trade(trade: Trade, include_details: bool = False) -> dict:
+    tags = [
+        {"id": tl.tag.id, "name": tl.tag.name, "category": tl.tag.category, "color": tl.tag.color, "assigned_by": tl.assigned_by}
+        for tl in (trade.tag_links or [])
+        if tl.tag is not None
+    ]
+    base = {
+        "id": trade.id,
+        "account_id": trade.account_id,
+        "strategy_id": trade.strategy_id,
+        "symbol": trade.symbol,
+        "exchange": trade.exchange,
+        "asset_class": trade.asset_class,
+        "direction": trade.direction,
+        "status": trade.status,
+        "review_status": trade.review_status,
+        "entry_time": trade.entry_time.isoformat() if trade.entry_time else None,
+        "exit_time": trade.exit_time.isoformat() if trade.exit_time else None,
+        "entry_price": safe_float(trade.entry_price, 6),
+        "exit_price": safe_float(trade.exit_price, 6),
+        "quantity": safe_float(trade.quantity, 6),
+        "open_quantity": safe_float(trade.open_quantity, 6),
+        "contract_multiplier": safe_float(trade.contract_multiplier, 4),
+        "fx_rate_to_account": safe_float(trade.fx_rate_to_account, 6),
+        "stop_loss": safe_float(trade.stop_loss, 6),
+        "profit_target": safe_float(trade.profit_target, 6),
+        "initial_risk": safe_float(trade.initial_risk, 2),
+        "commissions": safe_float(trade.commissions, 2),
+        "fees": safe_float(trade.fees, 2),
+        "swap_charges": safe_float(trade.swap_charges, 2),
+        "gross_pnl": safe_float(trade.gross_pnl, 2),
+        "net_pnl": safe_float(trade.net_pnl, 2),
+        "unrealized_pnl": safe_float(trade.unrealized_pnl, 2),
+        "roi_percent": safe_float(trade.roi_percent, 2),
+        "planned_rr": safe_float(trade.planned_rr, 2),
+        "r_multiple": safe_float(trade.r_multiple, 2),
+        "holding_duration_seconds": trade.holding_duration_seconds,
+        "mfe": safe_float(trade.mfe, 2),
+        "mae": safe_float(trade.mae, 2),
+        "trading_session": trade.trading_session,
+        "emotional_state": trade.emotional_state,
+        "emotions": trade.emotions or [],
+        "mistakes": trade.mistakes or [],
+        "trade_rating": trade.trade_rating,
+        "notes": trade.notes,
+        "external_id": trade.external_id,
+        "is_synthetic_demo": trade.is_synthetic_demo,
+        "tags": tags,
+        "created_at": trade.created_at.isoformat() if trade.created_at else None,
+        "updated_at": trade.updated_at.isoformat() if trade.updated_at else None,
+    }
+    if include_details:
+        base["executions"] = [
+            {
+                "id": ex.id,
+                "side": ex.side,
+                "execution_role": ex.execution_role,
+                "executed_at": ex.executed_at.isoformat() if ex.executed_at else None,
+                "price": safe_float(ex.price, 6),
+                "quantity": safe_float(ex.quantity, 6),
+                "commission": safe_float(ex.commission, 2),
+                "fee": safe_float(ex.fee, 2),
+                "swap": safe_float(ex.swap, 2),
+                "notes": ex.notes,
+            }
+            for ex in (trade.executions or [])
+        ]
+        base["attachments"] = [
+            {
+                "id": att.id,
+                "filename": att.filename,
+                "content_type": att.content_type,
+                "size_bytes": att.size_bytes,
+                "caption": att.caption,
+                "url": f"/api/v1/trades/{trade.id}/attachments/{att.id}/download",
+                "created_at": att.created_at.isoformat() if att.created_at else None,
+            }
+            for att in (trade.attachments or [])
+        ]
+        base["rule_results"] = [
+            {
+                "id": rr.id,
+                "rule_id": rr.rule_id,
+                "followed": rr.followed,
+                "notes": rr.notes,
+            }
+            for rr in (trade.rule_results or [])
+        ]
+    return base
+
+
+def build_filtered_trades_query(
+    db: Session,
+    user_id: str,
+    account_id: Optional[str] = None,
+    asset_class: Optional[str] = None,
+    symbol: Optional[str] = None,
+    strategy_id: Optional[str] = None,
+    direction: Optional[str] = None,
+    status: Optional[str] = None,
+    session: Optional[str] = None,
+    tag_id: Optional[str] = None,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
+    search: Optional[str] = None,
+    include_demo: bool = True,
+):
+    q = db.query(Trade).filter(Trade.user_id == user_id)
+    if not include_demo:
+        q = q.filter(Trade.is_synthetic_demo.is_(False))
+    if account_id:
+        q = q.filter(Trade.account_id == account_id)
+    if asset_class:
+        q = q.filter(Trade.asset_class == asset_class)
+    if symbol:
+        q = q.filter(Trade.symbol.ilike(f"%{symbol.strip()}%"))
+    if strategy_id:
+        if strategy_id == "unassigned":
+            q = q.filter(Trade.strategy_id.is_(None))
+        else:
+            q = q.filter(Trade.strategy_id == strategy_id)
+    if direction:
+        q = q.filter(Trade.direction == direction.lower())
+    if status:
+        q = q.filter(Trade.status == status.lower())
+    if session:
+        q = q.filter(Trade.trading_session == session)
+    if tag_id:
+        q = q.join(TradeTag, TradeTag.trade_id == Trade.id).filter(TradeTag.tag_id == tag_id)
+    if date_from:
+        try:
+            dt = datetime.fromisoformat(date_from.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            q = q.filter(Trade.entry_time >= dt)
+        except ValueError:
+            pass
+    if date_to:
+        try:
+            s = date_to
+            if len(s) == 10:
+                s = f"{s}T23:59:59+00:00"
+            dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            q = q.filter(Trade.entry_time <= dt)
+        except ValueError:
+            pass
+    if search:
+        like = f"%{search.strip()}%"
+        q = q.filter(or_(Trade.symbol.ilike(like), Trade.notes.ilike(like), Trade.emotional_state.ilike(like)))
+    return q
+
+
+def trades_to_records(trades: list[Trade]) -> list[TradeRecord]:
+    return [
+        TradeRecord(
+            id=t.id,
+            symbol=t.symbol,
+            direction=t.direction,
+            status=t.status,
+            entry_time=t.entry_time,
+            exit_time=t.exit_time,
+            gross_pnl=to_decimal(t.gross_pnl),
+            net_pnl=to_decimal(t.net_pnl),
+            commissions=to_decimal(t.commissions),
+            fees=to_decimal(t.fees),
+            swap_charges=to_decimal(t.swap_charges),
+            r_multiple=t.r_multiple,
+            planned_rr=t.planned_rr,
+            holding_duration_seconds=t.holding_duration_seconds,
+            strategy_id=t.strategy_id,
+            trading_session=t.trading_session,
+            asset_class=t.asset_class,
+            unrealized_pnl=to_decimal(t.unrealized_pnl),
+        )
+        for t in trades
+    ]
+
+
+def recompute_trade_from_db_executions(db: Session, trade: Trade) -> None:
+    execs = (
+        db.query(TradeExecution)
+        .filter(TradeExecution.trade_id == trade.id)
+        .order_by(TradeExecution.executed_at.asc())
+        .all()
+    )
+    if not execs:
+        return
+    inputs = [
+        ExecutionInput(
+            side=e.side,
+            executed_at=e.executed_at,
+            price=to_decimal(e.price),
+            quantity=to_decimal(e.quantity),
+            commission=to_decimal(e.commission),
+            fee=to_decimal(e.fee),
+            swap=to_decimal(e.swap),
+            execution_role=e.execution_role,
+        )
+        for e in execs
+    ]
+    res = reconstruct_trade_from_executions(
+        inputs,
+        contract_multiplier=to_decimal(trade.contract_multiplier, Decimal("1")),
+        fx_rate=to_decimal(trade.fx_rate_to_account, Decimal("1")),
+        stop_loss=trade.stop_loss,
+        profit_target=trade.profit_target,
+        direction_hint=trade.direction,
+    )
+    trade.direction = res.direction
+    trade.status = res.status
+    trade.entry_time = res.entry_time
+    trade.exit_time = res.exit_time
+    trade.entry_price = res.entry_price
+    trade.exit_price = res.exit_price
+    trade.quantity = res.total_entry_qty
+    trade.open_quantity = res.open_qty
+    trade.commissions = res.commissions
+    trade.fees = res.fees
+    trade.swap_charges = res.swap_charges
+    trade.gross_pnl = res.gross_pnl
+    trade.net_pnl = res.net_pnl
+    trade.roi_percent = res.roi_percent
+    trade.initial_risk = res.initial_risk
+    trade.planned_rr = res.planned_rr
+    trade.r_multiple = res.r_multiple
+    trade.holding_duration_seconds = res.holding_duration_seconds
+    db.flush()
+
+
+def get_initial_balance_and_flows(
+    db: Session, user_id: str, account_id: Optional[str] = None
+) -> tuple[Decimal, list[CashFlowRecord]]:
+    aq = db.query(TradingAccount).filter(TradingAccount.user_id == user_id)
+    tq = db.query(AccountTransaction).filter(AccountTransaction.user_id == user_id)
+    if account_id:
+        aq = aq.filter(TradingAccount.id == account_id)
+        tq = tq.filter(AccountTransaction.account_id == account_id)
+    accounts = aq.all()
+    txs = tq.all()
+    init_bal = sum((to_decimal(a.initial_balance) for a in accounts), Decimal("0"))
+    flows = [
+        CashFlowRecord(occurred_at=tx.occurred_at, tx_type=tx.tx_type, amount=to_decimal(tx.amount))
+        for tx in txs
+    ]
+    return init_bal, flows

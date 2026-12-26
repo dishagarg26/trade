@@ -1,0 +1,308 @@
+"""Trading Calendar & Daily Journal API."""
+from __future__ import annotations
+
+import calendar as py_cal
+from collections import defaultdict
+from datetime import date, datetime, timezone
+from typing import Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel
+from sqlalchemy.orm import Session
+
+from app.api.v1.helpers import serialize_trade
+from app.core.database import get_db
+from app.core.deps import get_current_user
+from app.models.entities import JournalEntry, JournalTemplate, Trade, User
+
+router = APIRouter(tags=["Calendar & Daily Journal"])
+
+
+class DailyJournalUpsert(BaseModel):
+    title: Optional[str] = None
+    content: str = ""
+    pre_market_plan: str = ""
+    daily_goals: str = ""
+    post_market_review: str = ""
+    mood: str = ""
+    emotions: list[str] = []
+    mistakes: list[str] = []
+    lessons_learned: str = ""
+    adherence_score: Optional[int] = None
+    checklist_json: list = []
+    tags_json: list = []
+    template_id: Optional[str] = None
+
+
+class TemplateCreate(BaseModel):
+    name: str
+    template_type: str = "daily"
+    content_markdown: str = ""
+    sections_json: list = []
+    is_default: bool = False
+
+
+@router.get("/calendar")
+def get_calendar_month(
+    year: int = Query(..., ge=2000, le=2100),
+    month: int = Query(..., ge=1, le=12),
+    account_id: Optional[str] = None,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    first_day = date(year, month, 1)
+    last_dom = py_cal.monthrange(year, month)[1]
+    start_dt = datetime(year, month, 1, 0, 0, 0, tzinfo=timezone.utc)
+    end_dt = datetime(year, month, last_dom, 23, 59, 59, tzinfo=timezone.utc)
+
+    q = db.query(Trade).filter(Trade.user_id == user.id, Trade.entry_time >= start_dt, Trade.entry_time <= end_dt)
+    if account_id:
+        q = q.filter(Trade.account_id == account_id)
+    trades = q.all()
+
+    journals = (
+        db.query(JournalEntry)
+        .filter(
+            JournalEntry.user_id == user.id,
+            JournalEntry.entry_type == "daily",
+            JournalEntry.entry_date >= first_day,
+            JournalEntry.entry_date <= date(year, month, last_dom),
+        )
+        .all()
+    )
+    journal_dates = {j.entry_date.isoformat() for j in journals if j.entry_date}
+
+    day_map: dict[str, dict] = defaultdict(lambda: {"net_pnl": 0.0, "gross_pnl": 0.0, "trades": 0, "wins": 0, "losses": 0})
+    for t in trades:
+        dt = t.exit_time or t.entry_time
+        key = dt.date().isoformat()
+        pnl = float(t.net_pnl)
+        day_map[key]["net_pnl"] += pnl
+        day_map[key]["gross_pnl"] += float(t.gross_pnl)
+        day_map[key]["trades"] += 1
+        if t.status in ("closed", "partial"):
+            if pnl > 0.01:
+                day_map[key]["wins"] += 1
+            elif pnl < -0.01:
+                day_map[key]["losses"] += 1
+
+    days_list = []
+    weekly_map: dict[int, dict] = defaultdict(lambda: {"net_pnl": 0.0, "trades": 0, "trading_days": 0})
+    win_days = 0
+    loss_days = 0
+    total_pnl = 0.0
+    total_trades = 0
+
+    for d_num in range(1, last_dom + 1):
+        cur = date(year, month, d_num)
+        key = cur.isoformat()
+        info = day_map.get(key)
+        week_num = cur.isocalendar()[1]
+        if info:
+            np = round(info["net_pnl"], 2)
+            wr = round(info["wins"] / info["trades"] * 100, 1) if info["trades"] else 0.0
+            total_pnl += np
+            total_trades += info["trades"]
+            if np > 0.01:
+                win_days += 1
+            elif np < -0.01:
+                loss_days += 1
+            weekly_map[week_num]["net_pnl"] += np
+            weekly_map[week_num]["trades"] += info["trades"]
+            weekly_map[week_num]["trading_days"] += 1
+            days_list.append({
+                "date": key,
+                "net_pnl": np,
+                "gross_pnl": round(info["gross_pnl"], 2),
+                "trades": info["trades"],
+                "wins": info["wins"],
+                "losses": info["losses"],
+                "win_rate": wr,
+                "has_journal": key in journal_dates,
+            })
+        else:
+            days_list.append({
+                "date": key,
+                "net_pnl": 0.0,
+                "gross_pnl": 0.0,
+                "trades": 0,
+                "wins": 0,
+                "losses": 0,
+                "win_rate": 0.0,
+                "has_journal": key in journal_dates,
+            })
+
+    trading_days = win_days + loss_days
+    return {
+        "year": year,
+        "month": month,
+        "days": days_list,
+        "summary": {
+            "net_pnl": round(total_pnl, 2),
+            "total_trades": total_trades,
+            "trading_days": len(day_map),
+            "winning_days": win_days,
+            "losing_days": loss_days,
+            "day_win_rate": round(win_days / trading_days * 100, 1) if trading_days > 0 else 0.0,
+        },
+        "weekly_summaries": [
+            {"week": w, "net_pnl": round(v["net_pnl"], 2), "trades": v["trades"], "trading_days": v["trading_days"]}
+            for w, v in sorted(weekly_map.items())
+        ],
+    }
+
+
+@router.get("/journal/daily/{day_str}")
+def get_daily_journal(day_str: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    try:
+        target_date = date.fromisoformat(day_str)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid date format. Use YYYY-MM-DD.")
+
+    start_dt = datetime(target_date.year, target_date.month, target_date.day, 0, 0, 0, tzinfo=timezone.utc)
+    end_dt = datetime(target_date.year, target_date.month, target_date.day, 23, 59, 59, tzinfo=timezone.utc)
+    trades = (
+        db.query(Trade)
+        .filter(Trade.user_id == user.id, Trade.entry_time >= start_dt, Trade.entry_time <= end_dt)
+        .order_by(Trade.entry_time.asc())
+        .all()
+    )
+    entry = (
+        db.query(JournalEntry)
+        .filter(
+            JournalEntry.user_id == user.id,
+            JournalEntry.entry_type == "daily",
+            JournalEntry.entry_date == target_date,
+        )
+        .first()
+    )
+    closed = [t for t in trades if t.status in ("closed", "partial")]
+    net_pnl = round(sum(float(t.net_pnl) for t in closed), 2)
+    wins = sum(1 for t in closed if float(t.net_pnl) > 0.01)
+
+    return {
+        "date": day_str,
+        "summary": {
+            "total_trades": len(trades),
+            "closed_trades": len(closed),
+            "wins": wins,
+            "losses": sum(1 for t in closed if float(t.net_pnl) < -0.01),
+            "win_rate": round(wins / len(closed) * 100, 1) if closed else 0.0,
+            "net_pnl": net_pnl,
+            "gross_pnl": round(sum(float(t.gross_pnl) for t in closed), 2),
+            "total_costs": round(sum(float(t.commissions) + float(t.fees) + float(t.swap_charges) for t in trades), 2),
+        },
+        "trades": [serialize_trade(t) for t in trades],
+        "entry": {
+            "id": entry.id,
+            "title": entry.title,
+            "content": entry.content,
+            "pre_market_plan": entry.pre_market_plan,
+            "daily_goals": entry.daily_goals,
+            "post_market_review": entry.post_market_review,
+            "mood": entry.mood,
+            "emotions": entry.emotions or [],
+            "mistakes": entry.mistakes or [],
+            "lessons_learned": entry.lessons_learned,
+            "adherence_score": entry.adherence_score,
+            "checklist_json": entry.checklist_json or [],
+            "tags_json": entry.tags_json or [],
+            "updated_at": entry.updated_at.isoformat() if entry.updated_at else None,
+        } if entry else None,
+    }
+
+
+@router.put("/journal/daily/{day_str}")
+def upsert_daily_journal(
+    day_str: str,
+    payload: DailyJournalUpsert,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    try:
+        target_date = date.fromisoformat(day_str)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid date format. Use YYYY-MM-DD.")
+
+    entry = (
+        db.query(JournalEntry)
+        .filter(
+            JournalEntry.user_id == user.id,
+            JournalEntry.entry_type == "daily",
+            JournalEntry.entry_date == target_date,
+        )
+        .first()
+    )
+    if not entry:
+        entry = JournalEntry(
+            user_id=user.id,
+            entry_type="daily",
+            entry_date=target_date,
+            title=payload.title or f"Daily Journal — {day_str}",
+        )
+        db.add(entry)
+    elif payload.title:
+        entry.title = payload.title
+
+    entry.content = payload.content
+    entry.pre_market_plan = payload.pre_market_plan
+    entry.daily_goals = payload.daily_goals
+    entry.post_market_review = payload.post_market_review
+    entry.mood = payload.mood
+    entry.emotions = payload.emotions
+    entry.mistakes = payload.mistakes
+    entry.lessons_learned = payload.lessons_learned
+    entry.adherence_score = payload.adherence_score
+    entry.checklist_json = payload.checklist_json
+    entry.tags_json = payload.tags_json
+    entry.template_id = payload.template_id
+    db.commit()
+    db.refresh(entry)
+    return {
+        "id": entry.id,
+        "date": day_str,
+        "title": entry.title,
+        "updated_at": entry.updated_at.isoformat() if entry.updated_at else None,
+    }
+
+
+@router.get("/journal/templates")
+def list_templates(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    rows = db.query(JournalTemplate).filter(JournalTemplate.user_id == user.id).order_by(JournalTemplate.created_at.asc()).all()
+    return [
+        {
+            "id": t.id,
+            "name": t.name,
+            "template_type": t.template_type,
+            "content_markdown": t.content_markdown,
+            "sections_json": t.sections_json,
+            "is_default": t.is_default,
+        }
+        for t in rows
+    ]
+
+
+@router.post("/journal/templates")
+def create_template(payload: TemplateCreate, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    tpl = JournalTemplate(
+        user_id=user.id,
+        name=payload.name.strip(),
+        template_type=payload.template_type,
+        content_markdown=payload.content_markdown,
+        sections_json=payload.sections_json,
+        is_default=payload.is_default,
+    )
+    db.add(tpl)
+    db.commit()
+    db.refresh(tpl)
+    return {"id": tpl.id, "name": tpl.name, "template_type": tpl.template_type, "content_markdown": tpl.content_markdown}
+
+
+@router.delete("/journal/templates/{tpl_id}")
+def delete_template(tpl_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    tpl = db.query(JournalTemplate).filter(JournalTemplate.id == tpl_id, JournalTemplate.user_id == user.id).first()
+    if not tpl:
+        raise HTTPException(status_code=404, detail="Template not found.")
+    db.delete(tpl)
+    db.commit()
+    return {"ok": True}

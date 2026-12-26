@@ -1,0 +1,26 @@
+# Render Blueprint for EdgeLedger Backend (FastAPI + Docker)
+# Deploy frontend/ on Vercel and database on Neon/Supabase (free PostgreSQL).
+services:
+  - type: web
+    name: edgeledger-api
+    runtime: docker
+    rootDir: backend
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: ENVIRONMENT
+        value: production
+      - key: DATABASE_URL
+        sync: false # Paste your Neon/Supabase PostgreSQL connection string
+      - key: SECRET_KEY
+        generateValue: true
+      - key: ENCRYPTION_KEY
+        sync: false # Optional Fernet key
+      - key: ALLOWED_ORIGINS
+        sync: false # e.g. https://your-app.vercel.app
+      - key: FRONTEND_URL
+        sync: false # e.g. https://your-app.vercel.app
+      - key: LLM_PROVIDER
+        value: none
+      - key: LLM_API_KEY
+        sync: false

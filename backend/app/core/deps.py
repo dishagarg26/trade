@@ -1,0 +1,99 @@
+"""FastAPI dependency injection: authenticated user, rate limiter, audit logger."""
+from __future__ import annotations
+
+import threading
+import time
+from collections import defaultdict, deque
+from typing import Optional
+
+from fastapi import Depends, HTTPException, Request, status
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from sqlalchemy.orm import Session
+
+from app.core.config import get_settings
+from app.core.database import get_db
+from app.core.security import decode_token
+
+settings = get_settings()
+bearer_scheme = HTTPBearer(auto_error=False)
+
+# Simple sliding-window rate limiter (Redis-backed upgrade available in production)
+_rate_lock = threading.Lock()
+_rate_buckets: dict[str, deque[float]] = defaultdict(deque)
+
+
+def check_rate_limit(request: Request) -> None:
+    if settings.ENVIRONMENT == "test":
+        return
+    client_ip = request.client.host if request.client else "unknown"
+    now = time.monotonic()
+    window = 60.0
+    limit = settings.RATE_LIMIT_PER_MINUTE
+    with _rate_lock:
+        bucket = _rate_buckets[client_ip]
+        while bucket and now - bucket[0] > window:
+            bucket.popleft()
+        if len(bucket) >= limit:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Rate limit exceeded. Please wait before retrying.",
+            )
+        bucket.append(now)
+
+
+def get_current_user(
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
+    request: Request = None,  # type: ignore[assignment]
+    db: Session = Depends(get_db),
+):
+    from app.models.entities import User
+
+    token: Optional[str] = None
+    if credentials and credentials.scheme.lower() == "bearer":
+        token = credentials.credentials
+    elif request is not None:
+        token = request.cookies.get("edgeledger_access")
+
+    if not token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    payload = decode_token(token, expected_type="access")
+    if not payload or not payload.get("sub"):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired access token",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    user = db.query(User).filter(User.id == payload["sub"], User.is_active.is_(True)).first()
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="User not found or inactive",
+        )
+    return user
+
+
+def log_audit(
+    db: Session,
+    user_id: Optional[str],
+    action: str,
+    entity_type: str = "",
+    entity_id: str = "",
+    metadata: Optional[dict] = None,
+    ip_address: str = "",
+) -> None:
+    from app.models.entities import AuditLog
+
+    entry = AuditLog(
+        user_id=user_id,
+        action=action,
+        entity_type=entity_type,
+        entity_id=entity_id,
+        metadata_json=metadata or {},
+        ip_address=ip_address,
+    )
+    db.add(entry)

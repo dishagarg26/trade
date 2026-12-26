@@ -1,0 +1,72 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg-canvas: #F5F7FB;
+  --bg-surface: #FFFFFF;
+  --bg-elevated: #EEF2F7;
+  --border-subtle: #DFE5EE;
+  --text-primary: #0F172A;
+  --text-muted: #64748B;
+}
+
+.dark {
+  --bg-canvas: #080C14;
+  --bg-surface: #0E1420;
+  --bg-elevated: #151E2E;
+  --border-subtle: #1F2A3E;
+  --text-primary: #E8EEF7;
+  --text-muted: #8494AB;
+}
+
+@layer base {
+  html,
+  body {
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    -webkit-font-smoothing: antialiased;
+  }
+
+  * {
+    border-color: var(--border-subtle);
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Custom sleek scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(100, 116, 139, 0.35);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(100, 116, 139, 0.55);
+}
+
+/* Markdown prose polish for AI Assistant & Notebook */
+.prose-edge h1, .prose-edge h2, .prose-edge h3 {
+  font-weight: 600;
+  margin-top: 0.9rem;
+  margin-bottom: 0.4rem;
+}
+.prose-edge h3 { font-size: 0.95rem; }
+.prose-edge p { margin: 0.35rem 0; line-height: 1.55; }
+.prose-edge ul, .prose-edge ol { margin: 0.35rem 0 0.35rem 1.25rem; list-style: disc; }
+.prose-edge ol { list-style: decimal; }
+.prose-edge li { margin: 0.2rem 0; }
+.prose-edge table { width: 100%; border-collapse: collapse; margin: 0.6rem 0; font-size: 0.8rem; }
+.prose-edge th, .prose-edge td { border: 1px solid var(--border-subtle); padding: 0.35rem 0.6rem; text-align: left; }
+.prose-edge th { background: var(--bg-elevated); font-weight: 600; }
+.prose-edge hr { border: 0; border-top: 1px solid var(--border-subtle); margin: 0.7rem 0; }
+.prose-edge strong { color: var(--text-primary); font-weight: 600; }
