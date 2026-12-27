@@ -35,6 +35,7 @@ APPROVED_BROKER_HOSTS: dict[str, set[str]] = {
 APPROVED_MARKET_DATA_HOSTS: set[str] = {
     "api.binance.com",
     "data-api.binance.vision",
+    "stream.binance.com",
     "www.alphavantage.co",
     "api.polygon.io",
 }
