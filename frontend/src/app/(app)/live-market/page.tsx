@@ -100,6 +100,7 @@ export default function LiveMarketPage() {
   const [liveTickers, setLiveTickers] = useState<Record<string, TickerItem>>({});
   const [lastTickAt, setLastTickAt] = useState<string | null>(null);
   const [lastTickMs, setLastTickMs] = useState<number>(0);
+  const [wsOpenedMs, setWsOpenedMs] = useState<number>(0);
   const [wsMsgCount, setWsMsgCount] = useState<number>(0);
   const [reconnectNonce, setReconnectNonce] = useState<number>(0);
   const wsRef = useRef<WebSocket | null>(null);
@@ -150,12 +151,13 @@ export default function LiveMarketPage() {
   // Stale feed detector: flag STALE if connected WS receives zero frames for >15 seconds
   useEffect(() => {
     const checker = setInterval(() => {
-      if (wsState === "live" && lastTickMs > 0 && Date.now() - lastTickMs > 15000) {
+      const refMs = lastTickMs || wsOpenedMs;
+      if (wsState === "live" && refMs > 0 && Date.now() - refMs > 15000) {
         setWsState("stale");
       }
     }, 3000);
     return () => clearInterval(checker);
-  }, [wsState, lastTickMs]);
+  }, [wsState, lastTickMs, wsOpenedMs]);
 
   // Direct read-only Binance public WebSocket stream with automatic reconnect + REST fallback
   useEffect(() => {
@@ -176,6 +178,7 @@ export default function LiveMarketPage() {
         ws.onopen = () => {
           if (closed) return;
           retryRef.current = 0;
+          setWsOpenedMs(Date.now());
           setWsState("live");
         };
 
