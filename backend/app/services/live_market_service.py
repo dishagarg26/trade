@@ -91,6 +91,7 @@ def fetch_live_tickers(symbols: list[str] | None = None) -> dict[str, Any]:
 
     payload = {
         "provider": "binance_public",
+        "quote_currency": "USDT",
         "is_synthetic": False,
         "ws_base_url": BINANCE_WS_BASE,
         "updated_at": datetime.now(timezone.utc).isoformat(),
@@ -146,6 +147,7 @@ def fetch_live_klines(symbol: str, interval: str = "1m", limit: int = 120) -> di
         "symbol": sym,
         "interval": iv,
         "provider": "binance_public",
+        "quote_currency": "USDT",
         "is_synthetic": False,
         "ws_stream": f"{BINANCE_WS_BASE}/ws/{sym.lower()}@kline_{iv}",
         "updated_at": datetime.now(timezone.utc).isoformat(),
@@ -187,6 +189,7 @@ def fetch_live_orderbook(symbol: str, limit: int = 15) -> dict[str, Any]:
     payload = {
         "symbol": sym,
         "provider": "binance_public",
+        "quote_currency": "USDT",
         "is_synthetic": False,
         "best_bid": best_bid,
         "best_ask": best_ask,
@@ -257,7 +260,28 @@ def compute_live_crypto_unrealized(db, user_id: str, account_id: str | None = No
     """
     from decimal import Decimal
     from app.models.entities import Trade, TradingAccount
-    from app.services.math_engine import to_decimal
+    from app.services.math_engine import convert_currency, to_decimal
+
+    # Explicit reference FX rates (USD value of 1 unit); never disguised as live FX feed
+    REFERENCE_FX_RATES_TO_USD: dict[str, Decimal] = {
+        "USD": Decimal("1"),
+        "USDT": Decimal("1"),
+        "EUR": Decimal("1.08"),
+        "GBP": Decimal("1.27"),
+        "INR": Decimal("0.0119"),
+        "JPY": Decimal("0.0066"),
+        "CAD": Decimal("0.72"),
+        "AUD": Decimal("0.65"),
+    }
+
+    def _fx(amt: Decimal, src: str, dst: str) -> Decimal:
+        s = src.upper()
+        d = dst.upper()
+        if s == d:
+            return amt
+        if s in REFERENCE_FX_RATES_TO_USD and d in REFERENCE_FX_RATES_TO_USD:
+            return convert_currency(amt, s, d, REFERENCE_FX_RATES_TO_USD)
+        return amt
 
     aq = db.query(TradingAccount).filter(TradingAccount.user_id == user_id, TradingAccount.is_archived.is_(False))
     tq = db.query(Trade).filter(Trade.user_id == user_id, Trade.status.in_(["open", "partial"]))
@@ -266,8 +290,14 @@ def compute_live_crypto_unrealized(db, user_id: str, account_id: str | None = No
         tq = tq.filter(Trade.account_id == account_id)
 
     accounts = aq.all()
+    accounts_by_id = {a.id: a for a in accounts}
     open_trades = tq.all()
-    realized_balance = sum((to_decimal(a.current_balance) for a in accounts), Decimal("0"))
+    # Normalize reporting currency to USD when summing across multi-currency accounts
+    target_currency = accounts[0].currency.upper() if len(accounts) == 1 else "USD"
+    realized_balance = sum(
+        (_fx(to_decimal(a.current_balance), a.currency.upper(), target_currency) for a in accounts),
+        Decimal("0"),
+    )
 
     mapped_pairs: dict[str, str] = {}
     unsupported_count = 0
@@ -317,19 +347,36 @@ def compute_live_crypto_unrealized(db, user_id: str, account_id: str | None = No
         mult = to_decimal(t.contract_multiplier) if to_decimal(t.contract_multiplier) > 0 else Decimal("1")
         if mark is not None and mark > 0:
             diff = (mark - entry_px) if t.direction == "long" else (entry_px - mark)
-            upnl = (diff * open_qty * mult).quantize(Decimal("0.01"))
-            total_unrealized += upnl
+            upnl_usdt = (diff * open_qty * mult).quantize(Decimal("0.01"))
+            acct = accounts_by_id.get(t.account_id)
+            acct_ccy = (acct.currency if acct else target_currency).upper()
+            # USDT spot quotes are treated as USD parity (~1:1) and converted to account/target currency when non-USD
+            upnl_account = (
+                _fx(upnl_usdt, "USDT", acct_ccy).quantize(Decimal("0.01"))
+                if acct_ccy not in ("USD", "USDT")
+                else upnl_usdt
+            )
+            upnl_reporting = (
+                _fx(upnl_usdt, "USDT", target_currency).quantize(Decimal("0.01"))
+                if target_currency not in ("USD", "USDT")
+                else upnl_usdt
+            )
+            total_unrealized += upnl_reporting
             upnl_pct = float(((diff / entry_px) * Decimal("100")).quantize(Decimal("0.01"))) if entry_px > 0 else 0.0
             positions.append({
                 "trade_id": t.id,
                 "account_id": t.account_id,
+                "account_currency": acct_ccy,
+                "quote_currency": "USDT",
                 "symbol": t.symbol,
                 "binance_symbol": pair,
                 "direction": t.direction,
                 "open_quantity": float(open_qty),
                 "entry_price": float(entry_px),
                 "mark_price": float(mark),
-                "unrealized_pnl": float(upnl),
+                "unrealized_pnl_usdt": float(upnl_usdt),
+                "unrealized_pnl": float(upnl_account),
+                "fx_converted": acct_ccy != "USD",
                 "unrealized_pnl_pct": upnl_pct,
                 "price_available": True,
             })
@@ -337,12 +384,14 @@ def compute_live_crypto_unrealized(db, user_id: str, account_id: str | None = No
             positions.append({
                 "trade_id": t.id,
                 "account_id": t.account_id,
+                "quote_currency": "USDT",
                 "symbol": t.symbol,
                 "binance_symbol": pair,
                 "direction": t.direction,
                 "open_quantity": float(open_qty),
                 "entry_price": float(entry_px),
                 "mark_price": None,
+                "unrealized_pnl_usdt": None,
                 "unrealized_pnl": None,
                 "unrealized_pnl_pct": None,
                 "price_available": False,
@@ -351,6 +400,9 @@ def compute_live_crypto_unrealized(db, user_id: str, account_id: str | None = No
     live_equity = (realized_balance + total_unrealized).quantize(Decimal("0.01")) if live_ok else realized_balance.quantize(Decimal("0.01"))
     return {
         "provider": "binance_public",
+        "quote_currency": "USDT",
+        "reporting_currency": target_currency,
+        "fx_basis": "USDT treated as ~1.00 USD and converted via reference FX table when account currency differs.",
         "is_synthetic": False,
         "live_prices_available": live_ok,
         "read_only": True,
@@ -363,7 +415,7 @@ def compute_live_crypto_unrealized(db, user_id: str, account_id: str | None = No
         "updated_at": datetime.now(timezone.utc).isoformat(),
         "error": err_msg or None,
         "notice": (
-            "Read-only mark-to-market overlay from Binance Public Spot prices. Stored realized P&L and balances are never modified."
+            "Read-only mark-to-market overlay from Binance Public Spot (USDT quotes). Converted to account currency when non-USD. Stored realized P&L and balances are never modified."
             if live_ok
             else f"Live Binance prices unavailable ({err_msg}). Stored balances remain unchanged; no synthetic prices used."
         ),

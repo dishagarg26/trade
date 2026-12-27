@@ -74,6 +74,23 @@ function fmtPrice(p: number) {
   return p.toFixed(6);
 }
 
+function fmtSignedCurrency(val: number | null | undefined, currency = "USD") {
+  if (val === null || val === undefined || !Number.isFinite(val)) return "N/A";
+  const sign = val < 0 ? "-" : "+";
+  const abs = Math.abs(val);
+  const formatted = abs.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const sym = currency === "USD" || currency === "USDT" ? "$" : currency === "INR" ? "₹" : currency === "EUR" ? "€" : currency === "GBP" ? "£" : `${currency} `;
+  return `${sign}${sym}${formatted}`;
+}
+
+function fmtBalance(val: number | null | undefined, currency = "USD") {
+  if (val === null || val === undefined || !Number.isFinite(val)) return "N/A";
+  const sign = val < 0 ? "-" : "";
+  const formatted = Math.abs(val).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const sym = currency === "USD" || currency === "USDT" ? "$" : currency === "INR" ? "₹" : currency === "EUR" ? "€" : currency === "GBP" ? "£" : `${currency} `;
+  return `${sign}${sym}${formatted}`;
+}
+
 export default function LiveMarketPage() {
   const [symbol, setSymbol] = useState("BTCUSDT");
   const [interval, setIntervalTf] = useState("1m");
@@ -315,7 +332,7 @@ export default function LiveMarketPage() {
                   {pct.toFixed(2)}%
                 </span>
               </div>
-              <div className="font-mono text-sm font-semibold mt-1">{t ? `$${fmtPrice(t.last_price)}` : "—"}</div>
+              <div className="font-mono text-sm font-semibold mt-1">{t ? `${fmtPrice(t.last_price)} USDT` : "—"}</div>
             </button>
           );
         })}
@@ -330,14 +347,14 @@ export default function LiveMarketPage() {
                 {symbol}
                 {activeTicker && (
                   <span className={cn("font-mono text-base", activeTicker.price_change_percent >= 0 ? "text-profit" : "text-loss")}>
-                    ${fmtPrice(activeTicker.last_price)}
+                    {fmtPrice(activeTicker.last_price)} <span className="text-[11px] font-sans text-muted font-normal">USDT</span>
                   </span>
                 )}
               </CardTitle>
               {activeTicker && (
                 <div className="flex items-center gap-3 text-[11px] font-mono text-muted">
-                  <span>H: ${fmtPrice(activeTicker.high_24h)}</span>
-                  <span>L: ${fmtPrice(activeTicker.low_24h)}</span>
+                  <span>H: {fmtPrice(activeTicker.high_24h)} USDT</span>
+                  <span>L: {fmtPrice(activeTicker.low_24h)} USDT</span>
                   {lastTickAt && <span>Tick: {lastTickAt}</span>}
                 </div>
               )}
@@ -369,7 +386,7 @@ export default function LiveMarketPage() {
               </div>
             )}
             <div className="mt-3 flex items-center justify-between flex-wrap gap-2 text-[11px] text-muted border-t border-border pt-2.5">
-              <span>Provenance: <strong>binance_public</strong> (real spot market data, not synthetic)</span>
+              <span>Provenance: <strong>binance_public</strong> (real spot market data, USDT-denominated, not synthetic)</span>
               <div className="flex items-center gap-3">
                 <Link href="/backtesting" className="text-accent hover:underline">Open Backtesting →</Link>
                 <Link href="/trades" className="text-accent hover:underline">Log Trade →</Link>
@@ -388,9 +405,9 @@ export default function LiveMarketPage() {
           </CardHeader>
           <CardContent className="flex-1 space-y-2 text-[11px] font-mono">
             <div className="grid grid-cols-3 text-[10px] font-sans text-muted px-1">
-              <span>Price</span>
+              <span>Price (USDT)</span>
               <span className="text-right">Size</span>
-              <span className="text-right">Total</span>
+              <span className="text-right">Total (USDT)</span>
             </div>
             {/* Asks (reversed so lowest ask sits near mid) */}
             <div className="space-y-0.5">
@@ -408,7 +425,7 @@ export default function LiveMarketPage() {
             </div>
             <div className="border-y border-border py-1.5 text-center font-bold text-xs">
               {orderbook?.best_bid && orderbook?.best_ask
-                ? `$${fmtPrice((orderbook.best_bid + orderbook.best_ask) / 2)}`
+                ? `${fmtPrice((orderbook.best_bid + orderbook.best_ask) / 2)} USDT`
                 : "—"}
             </div>
             {/* Bids */}
@@ -439,23 +456,19 @@ export default function LiveMarketPage() {
             </div>
             <div className="flex items-center gap-3 text-xs font-mono flex-wrap">
               <div className="rounded border border-border px-2.5 py-1">
-                <span className="text-muted font-sans mr-1.5">Realized Bal:</span>
-                <strong>${Number(livePnl.recorded_realized_balance || 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}</strong>
+                <span className="text-muted font-sans mr-1.5">Realized Bal ({livePnl.reporting_currency || "USD"}):</span>
+                <strong>{fmtBalance(livePnl.recorded_realized_balance, livePnl.reporting_currency || "USD")}</strong>
               </div>
               <div className="rounded border border-border px-2.5 py-1">
                 <span className="text-muted font-sans mr-1.5">Live uP&amp;L:</span>
                 <strong className={(livePnl.total_live_unrealized_pnl ?? 0) >= 0 ? "text-profit" : "text-loss"}>
-                  {livePnl.total_live_unrealized_pnl !== null && livePnl.total_live_unrealized_pnl !== undefined
-                    ? `${livePnl.total_live_unrealized_pnl >= 0 ? "+" : ""}$${Number(livePnl.total_live_unrealized_pnl).toLocaleString(undefined, { minimumFractionDigits: 2 })}`
-                    : "N/A"}
+                  {fmtSignedCurrency(livePnl.total_live_unrealized_pnl, livePnl.reporting_currency || "USD")}
                 </strong>
               </div>
               <div className="rounded border border-accent/40 bg-accent/10 px-2.5 py-1">
                 <span className="text-muted font-sans mr-1.5">Live Equity:</span>
                 <strong>
-                  {livePnl.live_account_equity !== null && livePnl.live_account_equity !== undefined
-                    ? `$${Number(livePnl.live_account_equity).toLocaleString(undefined, { minimumFractionDigits: 2 })}`
-                    : "N/A"}
+                  {fmtBalance(livePnl.live_account_equity, livePnl.reporting_currency || "USD")}
                 </strong>
               </div>
             </div>
@@ -468,17 +481,22 @@ export default function LiveMarketPage() {
                     <th className="text-left px-3 py-2">Symbol</th>
                     <th className="text-left px-3 py-2">Side</th>
                     <th className="text-right px-3 py-2">Open Qty</th>
-                    <th className="text-right px-3 py-2">Entry</th>
-                    <th className="text-right px-3 py-2">Live Mark</th>
+                    <th className="text-right px-3 py-2">Entry (USDT)</th>
+                    <th className="text-right px-3 py-2">Live Mark (USDT)</th>
                     <th className="text-right px-3 py-2">Live Unrealized P&amp;L</th>
                   </tr>
                 </thead>
                 <tbody>
                   {livePnl.positions.map((pos: any) => {
+                    const acctCcy = pos.account_currency || livePnl.reporting_currency || "USD";
                     const wsPx = liveTickers[pos.binance_symbol]?.last_price;
                     const mark = wsPx || pos.mark_price;
-                    const liveDiff = mark ? (pos.direction === "long" ? mark - pos.entry_price : pos.entry_price - mark) : null;
-                    const liveUpnl = liveDiff !== null ? liveDiff * pos.open_quantity : pos.unrealized_pnl;
+                    const liveDiffUsdt = mark ? (pos.direction === "long" ? mark - pos.entry_price : pos.entry_price - mark) : null;
+                    // For non-USD accounts, use backend FX-converted unrealized_pnl scaled by mark movement ratio or backend value
+                    const liveUpnl =
+                      liveDiffUsdt !== null && !pos.fx_converted
+                        ? liveDiffUsdt * pos.open_quantity
+                        : pos.unrealized_pnl;
                     return (
                       <tr key={pos.trade_id} className="border-t border-border/50 font-mono">
                         <td className="px-3 py-2 font-sans font-semibold">
@@ -486,10 +504,15 @@ export default function LiveMarketPage() {
                         </td>
                         <td className="px-3 py-2 uppercase">{pos.direction}</td>
                         <td className="px-3 py-2 text-right">{pos.open_quantity}</td>
-                        <td className="px-3 py-2 text-right">${fmtPrice(pos.entry_price)}</td>
-                        <td className="px-3 py-2 text-right">{mark ? `$${fmtPrice(mark)}` : "—"}</td>
+                        <td className="px-3 py-2 text-right">{fmtPrice(pos.entry_price)} USDT</td>
+                        <td className="px-3 py-2 text-right">{mark ? `${fmtPrice(mark)} USDT` : "—"}</td>
                         <td className={cn("px-3 py-2 text-right font-semibold", (liveUpnl ?? 0) >= 0 ? "text-profit" : "text-loss")}>
-                          {liveUpnl !== null && liveUpnl !== undefined ? `${liveUpnl >= 0 ? "+" : ""}$${liveUpnl.toFixed(2)}` : "N/A"}
+                          {fmtSignedCurrency(liveUpnl, acctCcy)}
+                          {pos.fx_converted && pos.unrealized_pnl_usdt !== null && (
+                            <span className="block text-[10px] text-muted font-normal">
+                              ({fmtSignedCurrency(pos.unrealized_pnl_usdt, "USDT")} USDT)
+                            </span>
+                          )}
                         </td>
                       </tr>
                     );

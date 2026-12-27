@@ -190,3 +190,29 @@ def test_live_crypto_unrealized_pnl_readonly_and_isolated():
         # Cross-user isolation: user B sees zero positions
         res_b = client.get("/api/v1/live/positions-pnl", headers=h2)
         assert res_b.status_code == 200 and res_b.json()["supported_open_count"] == 0
+
+
+def test_usdt_quote_labeling_and_non_usd_fx_conversion():
+    h_inr = {"Authorization": f"Bearer {client.post('/api/v1/auth/register', json={'email': 'p10.inr@example.com', 'password': 'StrongPass123!', 'full_name': 'INR User'}).json()['access_token']}"}
+    acct_inr = client.post("/api/v1/accounts", headers=h_inr, json={
+        "name": "INR Crypto Desk", "broker_name": "Binance", "account_type": "live", "currency": "INR", "initial_balance": 100000,
+    }).json()
+    client.post("/api/v1/trades", headers=h_inr, json={
+        "account_id": acct_inr["id"], "symbol": "ETHUSDT", "asset_class": "crypto", "direction": "short",
+        "entry_time": "2026-12-20T10:00:00Z", "entry_price": 2000, "quantity": 1,
+    })
+    fake_tickers = {
+        "provider": "binance_public", "quote_currency": "USDT", "is_synthetic": False,
+        "ws_base_url": "wss://stream.binance.com:9443", "updated_at": "2026-12-27T00:00:00Z", "cached": False,
+        "tickers": [{"symbol": "ETHUSDT", "last_price": 2100.0}],
+    }
+    with patch("app.services.live_market_service.fetch_live_tickers", return_value=fake_tickers):
+        res = client.get("/api/v1/live/positions-pnl", headers=h_inr)
+        assert res.status_code == 200, res.text
+        d = res.json()
+        assert d["quote_currency"] == "USDT"
+        assert d["reporting_currency"] == "INR"
+        pos = d["positions"][0]
+        assert pos["fx_converted"] is True
+        assert pos["unrealized_pnl_usdt"] == -100.0  # short ETH rose $100
+        assert pos["unrealized_pnl"] < -100.0  # converted USD/USDT -> INR (~-8350+)
