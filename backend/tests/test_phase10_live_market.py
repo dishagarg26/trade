@@ -133,3 +133,60 @@ def test_live_market_never_fabricates_prices_on_upstream_error():
             assert False, "Must raise instead of fabricating synthetic prices"
         except RuntimeError as exc:
             assert "unavailable" in str(exc).lower()
+
+
+def test_live_crypto_unrealized_pnl_readonly_and_isolated():
+    from app.models.entities import Trade, TradingAccount
+
+    h1 = _auth()
+    # Second user for isolation check
+    r_b = client.post("/api/v1/auth/register", json={"email": "p10.other@example.com", "password": "StrongPass123!", "full_name": "Other"})
+    h2 = {"Authorization": f"Bearer {r_b.json()['access_token']}"} if r_b.status_code == 201 else {
+        "Authorization": f"Bearer {client.post('/api/v1/auth/login', json={'email': 'p10.other@example.com', 'password': 'StrongPass123!'}).json()['access_token']}"
+    }
+
+    acct = client.post("/api/v1/accounts", headers=h1, json={
+        "name": "Crypto Live", "broker_name": "Binance", "account_type": "live", "currency": "USD", "initial_balance": 50000,
+    }).json()
+    aid = acct["id"]
+
+    # Open LONG BTC trade (entry 90000, qty 0.5)
+    t_btc = client.post("/api/v1/trades", headers=h1, json={
+        "account_id": aid, "symbol": "BTC/USDT", "asset_class": "crypto", "direction": "long",
+        "entry_time": "2026-12-20T10:00:00Z", "entry_price": 90000, "quantity": 0.5,
+    }).json()
+    # Open stock trade (must be counted as unsupported, NOT guessed)
+    client.post("/api/v1/trades", headers=h1, json={
+        "account_id": aid, "symbol": "AAPL", "asset_class": "stocks", "direction": "long",
+        "entry_time": "2026-12-20T10:00:00Z", "entry_price": 200, "quantity": 10,
+    })
+
+    fake_tickers = {
+        "provider": "binance_public", "is_synthetic": False, "ws_base_url": "wss://stream.binance.com:9443",
+        "updated_at": "2026-12-27T00:00:00Z", "cached": False,
+        "tickers": [{"symbol": "BTCUSDT", "last_price": 95000.0}],
+    }
+    with patch("app.services.live_market_service.fetch_live_tickers", return_value=fake_tickers):
+        res = client.get("/api/v1/live/positions-pnl", headers=h1)
+        assert res.status_code == 200, res.text
+        d = res.json()
+        assert d["read_only"] is True
+        assert d["supported_open_count"] == 1
+        assert d["unsupported_open_count"] == 1
+        assert d["total_live_unrealized_pnl"] == 2500.0  # (95000 - 90000) * 0.5
+        assert d["recorded_realized_balance"] == 50000.0
+        assert d["live_account_equity"] == 52500.0
+
+        # Stored DB rows MUST remain untouched
+        db = _Session()
+        try:
+            db_t = db.query(Trade).filter(Trade.id == t_btc["id"]).first()
+            db_a = db.query(TradingAccount).filter(TradingAccount.id == aid).first()
+            assert float(db_t.unrealized_pnl) == 0.0
+            assert float(db_a.current_balance) == 50000.0
+        finally:
+            db.close()
+
+        # Cross-user isolation: user B sees zero positions
+        res_b = client.get("/api/v1/live/positions-pnl", headers=h2)
+        assert res_b.status_code == 200 and res_b.json()["supported_open_count"] == 0

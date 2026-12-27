@@ -6,13 +6,16 @@ import json
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect
+from sqlalchemy.orm import Session
 
+from app.core.database import get_db
 from app.core.deps import get_current_user
 from app.models.entities import User
 from app.services.live_market_service import (
     BINANCE_WS_BASE,
     LIVE_CRYPTO_SYMBOLS,
     VALID_INTERVALS,
+    compute_live_crypto_unrealized,
     fetch_live_klines,
     fetch_live_orderbook,
     fetch_live_tickers,
@@ -77,6 +80,16 @@ def get_live_orderbook(
         raise HTTPException(status_code=400, detail=str(exc))
     except RuntimeError as exc:
         raise HTTPException(status_code=502, detail=str(exc))
+
+
+@router.get("/positions-pnl")
+def get_live_positions_pnl(
+    account_id: Optional[str] = Query(default=None),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Read-only real-time unrealized P&L and live equity for open crypto positions."""
+    return compute_live_crypto_unrealized(db, user.id, account_id=account_id)
 
 
 @ws_router.websocket("/ws/market/{symbol}")

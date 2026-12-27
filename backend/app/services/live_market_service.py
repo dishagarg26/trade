@@ -233,3 +233,138 @@ def normalize_ws_kline_message(raw_msg: dict[str, Any]) -> dict[str, Any] | None
             "data_source": "binance_public",
         },
     }
+
+
+def _map_to_binance_pair(symbol: str, asset_class: str) -> str | None:
+    """Strictly map supported crypto symbols to Binance USDT spot pairs. Never guesses stocks/FX."""
+    if (asset_class or "").lower() != "crypto":
+        return None
+    clean = symbol.upper().replace("/", "").replace("-", "").replace("_", "").strip()
+    if clean.endswith("USDT") and clean.isalnum() and len(clean) >= 6:
+        return clean
+    if clean.endswith("USD") and clean.isalnum() and len(clean) >= 5:
+        return clean[:-3] + "USDT"
+    if clean in {"BTC", "ETH", "SOL", "BNB", "XRP", "ADA", "DOGE", "AVAX", "LINK", "DOT", "MATIC", "LTC"}:
+        return f"{clean}USDT"
+    return None
+
+
+def compute_live_crypto_unrealized(db, user_id: str, account_id: str | None = None) -> dict[str, Any]:
+    """Read-only mark-to-market unrealized P&L and live equity for open crypto positions.
+
+    GUARANTEE: Never modifies `trades`, `trade_executions`, or `trading_accounts` rows.
+    Stored realized trading results and balances remain completely untouched.
+    """
+    from decimal import Decimal
+    from app.models.entities import Trade, TradingAccount
+    from app.services.math_engine import to_decimal
+
+    aq = db.query(TradingAccount).filter(TradingAccount.user_id == user_id, TradingAccount.is_archived.is_(False))
+    tq = db.query(Trade).filter(Trade.user_id == user_id, Trade.status.in_(["open", "partial"]))
+    if account_id:
+        aq = aq.filter(TradingAccount.id == account_id)
+        tq = tq.filter(Trade.account_id == account_id)
+
+    accounts = aq.all()
+    open_trades = tq.all()
+    realized_balance = sum((to_decimal(a.current_balance) for a in accounts), Decimal("0"))
+
+    mapped_pairs: dict[str, str] = {}
+    unsupported_count = 0
+    for t in open_trades:
+        pair = _map_to_binance_pair(t.symbol, t.asset_class)
+        if pair:
+            mapped_pairs[t.id] = pair
+        else:
+            unsupported_count += 1
+
+    unique_pairs = sorted(set(mapped_pairs.values()))
+    if not unique_pairs:
+        return {
+            "provider": "binance_public",
+            "is_synthetic": False,
+            "live_prices_available": True,
+            "read_only": True,
+            "supported_open_count": 0,
+            "unsupported_open_count": unsupported_count,
+            "total_live_unrealized_pnl": 0.0,
+            "recorded_realized_balance": float(realized_balance.quantize(Decimal("0.01"))),
+            "live_account_equity": float(realized_balance.quantize(Decimal("0.01"))),
+            "positions": [],
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "notice": "No open cryptocurrency positions matched Binance USDT spot pairs.",
+        }
+
+    try:
+        ticker_resp = fetch_live_tickers(unique_pairs)
+        price_map = {t["symbol"]: to_decimal(t["last_price"]) for t in ticker_resp.get("tickers", [])}
+        live_ok = True
+        err_msg = ""
+    except RuntimeError as exc:
+        price_map = {}
+        live_ok = False
+        err_msg = str(exc)
+
+    positions: list[dict[str, Any]] = []
+    total_unrealized = Decimal("0")
+    for t in open_trades:
+        pair = mapped_pairs.get(t.id)
+        if not pair:
+            continue
+        mark = price_map.get(pair)
+        open_qty = to_decimal(t.open_quantity) if to_decimal(t.open_quantity) > 0 else to_decimal(t.quantity)
+        entry_px = to_decimal(t.entry_price)
+        mult = to_decimal(t.contract_multiplier) if to_decimal(t.contract_multiplier) > 0 else Decimal("1")
+        if mark is not None and mark > 0:
+            diff = (mark - entry_px) if t.direction == "long" else (entry_px - mark)
+            upnl = (diff * open_qty * mult).quantize(Decimal("0.01"))
+            total_unrealized += upnl
+            upnl_pct = float(((diff / entry_px) * Decimal("100")).quantize(Decimal("0.01"))) if entry_px > 0 else 0.0
+            positions.append({
+                "trade_id": t.id,
+                "account_id": t.account_id,
+                "symbol": t.symbol,
+                "binance_symbol": pair,
+                "direction": t.direction,
+                "open_quantity": float(open_qty),
+                "entry_price": float(entry_px),
+                "mark_price": float(mark),
+                "unrealized_pnl": float(upnl),
+                "unrealized_pnl_pct": upnl_pct,
+                "price_available": True,
+            })
+        else:
+            positions.append({
+                "trade_id": t.id,
+                "account_id": t.account_id,
+                "symbol": t.symbol,
+                "binance_symbol": pair,
+                "direction": t.direction,
+                "open_quantity": float(open_qty),
+                "entry_price": float(entry_px),
+                "mark_price": None,
+                "unrealized_pnl": None,
+                "unrealized_pnl_pct": None,
+                "price_available": False,
+            })
+
+    live_equity = (realized_balance + total_unrealized).quantize(Decimal("0.01")) if live_ok else realized_balance.quantize(Decimal("0.01"))
+    return {
+        "provider": "binance_public",
+        "is_synthetic": False,
+        "live_prices_available": live_ok,
+        "read_only": True,
+        "supported_open_count": len(positions),
+        "unsupported_open_count": unsupported_count,
+        "total_live_unrealized_pnl": float(total_unrealized.quantize(Decimal("0.01"))) if live_ok else None,
+        "recorded_realized_balance": float(realized_balance.quantize(Decimal("0.01"))),
+        "live_account_equity": float(live_equity) if live_ok else None,
+        "positions": positions,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+        "error": err_msg or None,
+        "notice": (
+            "Read-only mark-to-market overlay from Binance Public Spot prices. Stored realized P&L and balances are never modified."
+            if live_ok
+            else f"Live Binance prices unavailable ({err_msg}). Stored balances remain unchanged; no synthetic prices used."
+        ),
+    }

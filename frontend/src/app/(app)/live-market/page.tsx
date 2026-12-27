@@ -3,7 +3,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useQuery } from "@tanstack/react-query";
-import { Activity, Wifi, WifiOff, RefreshCw, ArrowUpRight, ArrowDownRight } from "lucide-react";
+import { Activity, Wifi, WifiOff, RefreshCw, ArrowUpRight, ArrowDownRight, AlertTriangle } from "lucide-react";
 import { apiFetch } from "@/lib/api";
 import { CandlestickChart } from "@/components/charts/CandlestickChart";
 import { Badge, Button, Card, CardContent, CardHeader, CardTitle, Select } from "@/components/ui/primitives";
@@ -78,18 +78,28 @@ export default function LiveMarketPage() {
   const [symbol, setSymbol] = useState("BTCUSDT");
   const [interval, setIntervalTf] = useState("1m");
   const [indicators, setIndicators] = useState<string[]>(["ema", "vwap"]);
-  const [wsState, setWsState] = useState<"connecting" | "live" | "polling" | "error">("connecting");
+  const [wsState, setWsState] = useState<"connecting" | "live" | "stale" | "polling" | "error">("connecting");
   const [liveCandles, setLiveCandles] = useState<CandlePoint[]>([]);
   const [liveTickers, setLiveTickers] = useState<Record<string, TickerItem>>({});
   const [lastTickAt, setLastTickAt] = useState<string | null>(null);
+  const [lastTickMs, setLastTickMs] = useState<number>(0);
+  const [wsMsgCount, setWsMsgCount] = useState<number>(0);
+  const [reconnectNonce, setReconnectNonce] = useState<number>(0);
   const wsRef = useRef<WebSocket | null>(null);
   const retryRef = useRef<number>(0);
 
-  // Initial real REST klines snapshot (also serves as fallback when WSS is blocked)
+  // Real-time read-only unrealized P&L for open crypto positions
+  const { data: livePnl } = useQuery({
+    queryKey: ["live-positions-pnl"],
+    queryFn: () => apiFetch("/api/v1/live/positions-pnl"),
+    refetchInterval: 10000,
+  });
+
+  // Initial real REST klines snapshot (also serves as fallback when WSS is blocked or stale)
   const { data: klinesResp, isFetching: klinesLoading, refetch: refetchKlines } = useQuery({
     queryKey: ["live-klines", symbol, interval],
     queryFn: () => apiFetch(`/api/v1/live/klines?symbol=${symbol}&interval=${interval}&limit=120`),
-    refetchInterval: wsState === "polling" ? 8000 : false,
+    refetchInterval: wsState === "polling" || wsState === "stale" ? 8000 : false,
   });
 
   // Initial real REST 24h ticker snapshot
@@ -120,6 +130,16 @@ export default function LiveMarketPage() {
     }
   }, [tickerResp]);
 
+  // Stale feed detector: flag STALE if connected WS receives zero frames for >15 seconds
+  useEffect(() => {
+    const checker = setInterval(() => {
+      if (wsState === "live" && lastTickMs > 0 && Date.now() - lastTickMs > 15000) {
+        setWsState("stale");
+      }
+    }, 3000);
+    return () => clearInterval(checker);
+  }, [wsState, lastTickMs]);
+
   // Direct read-only Binance public WebSocket stream with automatic reconnect + REST fallback
   useEffect(() => {
     let closed = false;
@@ -148,6 +168,10 @@ export default function LiveMarketPage() {
             const packet = JSON.parse(evt.data);
             const data = packet?.data;
             if (!data) return;
+            const nowMs = Date.now();
+            setLastTickMs(nowMs);
+            setWsMsgCount((c) => c + 1);
+            setWsState("live");
 
             if (data.e === "kline" && data.k) {
               const k = data.k;
@@ -170,7 +194,7 @@ export default function LiveMarketPage() {
                 }
                 return prev;
               });
-              setLastTickAt(new Date().toLocaleTimeString());
+              setLastTickAt(new Date(nowMs).toLocaleTimeString());
             } else if (data.e === "24hrTicker" && data.s) {
               setLiveTickers((prev) => ({
                 ...prev,
@@ -184,6 +208,7 @@ export default function LiveMarketPage() {
                   volume_24h: Number(data.v),
                 },
               }));
+              setLastTickAt(new Date(nowMs).toLocaleTimeString());
             }
           } catch {
             // ignore malformed frames
@@ -221,7 +246,7 @@ export default function LiveMarketPage() {
         }
       }
     };
-  }, [symbol, interval]);
+  }, [symbol, interval, reconnectNonce]);
 
   const activeTicker = liveTickers[symbol];
   const overlays = useMemo(() => {
@@ -257,13 +282,13 @@ export default function LiveMarketPage() {
           <p className="text-xs text-muted">Real-time Binance Public Spot WebSocket feed with automatic REST fallback. Zero synthetic prices.</p>
         </div>
         <div className="flex items-center gap-2 flex-wrap">
-          <Badge variant={wsState === "live" ? "profit" : wsState === "connecting" ? "accent" : "warn"}>
-            {wsState === "live" ? <Wifi className="h-3 w-3" /> : <WifiOff className="h-3 w-3" />}
-            {wsState === "live" ? "LIVE WS" : wsState === "connecting" ? "Connecting…" : "REST Polling"}
+          <Badge variant={wsState === "live" ? "profit" : wsState === "stale" ? "loss" : wsState === "connecting" ? "accent" : "warn"}>
+            {wsState === "live" ? <Wifi className="h-3 w-3" /> : wsState === "stale" ? <AlertTriangle className="h-3 w-3" /> : <WifiOff className="h-3 w-3" />}
+            {wsState === "live" ? `LIVE WS (${wsMsgCount})` : wsState === "stale" ? "STALE FEED" : wsState === "connecting" ? "Connecting…" : "REST Polling"}
           </Badge>
           <Badge variant="outline">Binance Public (No API Key)</Badge>
-          <Button size="sm" variant="outline" onClick={() => refetchKlines()}>
-            <RefreshCw className={cn("h-3.5 w-3.5", klinesLoading && "animate-spin")} /> Sync
+          <Button size="sm" variant="outline" onClick={() => { retryRef.current = 0; setReconnectNonce((n) => n + 1); refetchKlines(); }}>
+            <RefreshCw className={cn("h-3.5 w-3.5", klinesLoading && "animate-spin")} /> Reconnect
           </Button>
         </div>
       </div>
@@ -403,6 +428,78 @@ export default function LiveMarketPage() {
           </CardContent>
         </Card>
       </div>
+
+      {/* Real-Time Open Crypto Positions — Read-Only Unrealized P&L & Equity */}
+      {livePnl && (
+        <Card>
+          <CardHeader className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <CardTitle className="text-sm">Open Crypto Positions — Real-Time Unrealized P&amp;L &amp; Live Equity</CardTitle>
+              <p className="text-[11px] text-muted mt-0.5">{livePnl.notice}</p>
+            </div>
+            <div className="flex items-center gap-3 text-xs font-mono flex-wrap">
+              <div className="rounded border border-border px-2.5 py-1">
+                <span className="text-muted font-sans mr-1.5">Realized Bal:</span>
+                <strong>${Number(livePnl.recorded_realized_balance || 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}</strong>
+              </div>
+              <div className="rounded border border-border px-2.5 py-1">
+                <span className="text-muted font-sans mr-1.5">Live uP&amp;L:</span>
+                <strong className={(livePnl.total_live_unrealized_pnl ?? 0) >= 0 ? "text-profit" : "text-loss"}>
+                  {livePnl.total_live_unrealized_pnl !== null && livePnl.total_live_unrealized_pnl !== undefined
+                    ? `${livePnl.total_live_unrealized_pnl >= 0 ? "+" : ""}$${Number(livePnl.total_live_unrealized_pnl).toLocaleString(undefined, { minimumFractionDigits: 2 })}`
+                    : "N/A"}
+                </strong>
+              </div>
+              <div className="rounded border border-accent/40 bg-accent/10 px-2.5 py-1">
+                <span className="text-muted font-sans mr-1.5">Live Equity:</span>
+                <strong>
+                  {livePnl.live_account_equity !== null && livePnl.live_account_equity !== undefined
+                    ? `$${Number(livePnl.live_account_equity).toLocaleString(undefined, { minimumFractionDigits: 2 })}`
+                    : "N/A"}
+                </strong>
+              </div>
+            </div>
+          </CardHeader>
+          {(livePnl.positions || []).length > 0 && (
+            <CardContent className="overflow-x-auto pt-0">
+              <table className="w-full text-xs">
+                <thead className="bg-elevated/50 text-muted">
+                  <tr>
+                    <th className="text-left px-3 py-2">Symbol</th>
+                    <th className="text-left px-3 py-2">Side</th>
+                    <th className="text-right px-3 py-2">Open Qty</th>
+                    <th className="text-right px-3 py-2">Entry</th>
+                    <th className="text-right px-3 py-2">Live Mark</th>
+                    <th className="text-right px-3 py-2">Live Unrealized P&amp;L</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {livePnl.positions.map((pos: any) => {
+                    const wsPx = liveTickers[pos.binance_symbol]?.last_price;
+                    const mark = wsPx || pos.mark_price;
+                    const liveDiff = mark ? (pos.direction === "long" ? mark - pos.entry_price : pos.entry_price - mark) : null;
+                    const liveUpnl = liveDiff !== null ? liveDiff * pos.open_quantity : pos.unrealized_pnl;
+                    return (
+                      <tr key={pos.trade_id} className="border-t border-border/50 font-mono">
+                        <td className="px-3 py-2 font-sans font-semibold">
+                          <Link href={`/trades/${pos.trade_id}`} className="hover:text-accent">{pos.symbol}</Link>
+                        </td>
+                        <td className="px-3 py-2 uppercase">{pos.direction}</td>
+                        <td className="px-3 py-2 text-right">{pos.open_quantity}</td>
+                        <td className="px-3 py-2 text-right">${fmtPrice(pos.entry_price)}</td>
+                        <td className="px-3 py-2 text-right">{mark ? `$${fmtPrice(mark)}` : "—"}</td>
+                        <td className={cn("px-3 py-2 text-right font-semibold", (liveUpnl ?? 0) >= 0 ? "text-profit" : "text-loss")}>
+                          {liveUpnl !== null && liveUpnl !== undefined ? `${liveUpnl >= 0 ? "+" : ""}$${liveUpnl.toFixed(2)}` : "N/A"}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </CardContent>
+          )}
+        </Card>
+      )}
     </div>
   );
 }
