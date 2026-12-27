@@ -312,6 +312,9 @@ def compute_live_crypto_unrealized(db, user_id: str, account_id: str | None = No
     if not unique_pairs:
         return {
             "provider": "binance_public",
+            "quote_currency": "USDT",
+            "reporting_currency": target_currency,
+            "fx_basis": "USDT treated as ~1.00 USD and converted via reference FX table when account currency differs.",
             "is_synthetic": False,
             "live_prices_available": True,
             "read_only": True,
