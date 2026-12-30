@@ -3,14 +3,16 @@
 @tailwind utilities;
 
 :root {
+  color-scheme: light;
   --bg-canvas: #F3F6FD;
-  --bg-surface: rgba(255, 255, 255, 0.9);
+  --bg-surface: #FFFFFF;
   --bg-surface-solid: #FFFFFF;
   --bg-elevated: #EAEFFC;
-  --border-subtle: rgba(99, 102, 241, 0.14);
-  --border-strong: rgba(99, 102, 241, 0.28);
+  --bg-input: #FFFFFF;
+  --border-subtle: rgba(99, 102, 241, 0.18);
+  --border-strong: rgba(99, 102, 241, 0.35);
   --text-primary: #0F172A;
-  --text-muted: #5B6B88;
+  --text-muted: #475569;
   --aurora-1: rgba(99, 102, 241, 0.13);
   --aurora-2: rgba(6, 182, 212, 0.12);
   --aurora-3: rgba(168, 85, 247, 0.11);
@@ -18,18 +20,20 @@
 }
 
 .dark {
-  --bg-canvas: #060914;
-  --bg-surface: rgba(13, 19, 36, 0.82);
-  --bg-surface-solid: #0D1324;
-  --bg-elevated: #151F38;
-  --border-subtle: rgba(129, 140, 248, 0.14);
-  --border-strong: rgba(129, 140, 248, 0.3);
-  --text-primary: #EEF2FF;
-  --text-muted: #8E9FBF;
-  --aurora-1: rgba(99, 102, 241, 0.22);
-  --aurora-2: rgba(6, 182, 212, 0.16);
-  --aurora-3: rgba(168, 85, 247, 0.17);
-  --aurora-4: rgba(16, 185, 129, 0.1);
+  color-scheme: dark;
+  --bg-canvas: #070B16;
+  --bg-surface: #0D1426;
+  --bg-surface-solid: #0D1426;
+  --bg-elevated: #17203A;
+  --bg-input: #111930;
+  --border-subtle: rgba(129, 140, 248, 0.2);
+  --border-strong: rgba(129, 140, 248, 0.4);
+  --text-primary: #F8FAFC;
+  --text-muted: #94A3B8;
+  --aurora-1: rgba(99, 102, 241, 0.2);
+  --aurora-2: rgba(6, 182, 212, 0.14);
+  --aurora-3: rgba(168, 85, 247, 0.15);
+  --aurora-4: rgba(16, 185, 129, 0.09);
 }
 
 @layer base {
@@ -49,6 +53,34 @@
 
   * {
     border-color: var(--border-subtle);
+  }
+
+  /* Guarantee crisp, readable text on ALL form controls & browser autofill */
+  input,
+  select,
+  textarea {
+    background-color: var(--bg-input);
+    color: var(--text-primary);
+  }
+
+  input::placeholder,
+  textarea::placeholder {
+    color: var(--text-muted);
+    opacity: 0.9;
+  }
+
+  select option {
+    background-color: var(--bg-surface-solid);
+    color: var(--text-primary);
+  }
+
+  input:-webkit-autofill,
+  input:-webkit-autofill:hover,
+  input:-webkit-autofill:focus,
+  select:-webkit-autofill {
+    -webkit-text-fill-color: var(--text-primary) !important;
+    -webkit-box-shadow: 0 0 0 1000px var(--bg-input) inset !important;
+    transition: background-color 9999s ease-in-out 0s;
   }
 }
 

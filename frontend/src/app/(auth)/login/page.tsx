@@ -80,7 +80,7 @@ export default function LoginPage() {
             Continue with Google
           </a>
         ) : (
-          <div className="flex items-center justify-between rounded-lg border border-border bg-elevated/50 px-3 py-2 text-[11px] text-muted">
+          <div className="flex items-center justify-between rounded-lg border border-border bg-elevated px-3 py-2 text-[11px] text-muted">
             <span>Google OAuth</span>
             <Badge variant="outline">Set env keys to enable</Badge>
           </div>

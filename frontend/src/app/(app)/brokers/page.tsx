@@ -22,11 +22,13 @@ import { useAppStore } from "@/lib/store";
 import { Badge, Button, Card, CardContent, CardHeader, CardTitle, Input, Label, Modal, Select } from "@/components/ui/primitives";
 
 const VANTAGE_SERVERS = [
+  "VantageMarkets-Live 15",
+  "VantageMarkets-Live",
+  "VantageMarkets-Demo",
   "VantageInternational-Demo",
   "VantageInternational-Live 15",
   "VantageInternational-Live",
   "VantageGlobal-Demo",
-  "VantageMarkets-Demo",
 ];
 
 const STATUS_META: Record<string, { label: string; variant: "profit" | "loss" | "warn" | "accent" | "outline" }> = {
@@ -315,7 +317,7 @@ export default function BrokersPage() {
                     {c.agent_version && <span>Agent v{c.agent_version}</span>}
                   </div>
                   {metrics && (
-                    <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] font-mono bg-canvas/70 border border-border rounded px-2 py-1 w-fit">
+                    <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] font-mono bg-elevated border border-border rounded px-2 py-1 w-fit">
                       <span>Balance: <strong>{Number(metrics.balance ?? 0).toLocaleString()} {metrics.currency || ""}</strong></span>
                       <span>Equity: <strong>{Number(metrics.equity ?? 0).toLocaleString()} {metrics.currency || ""}</strong></span>
                       <span>Open positions: <strong>{metrics.open_positions_count ?? (c.open_positions?.length || 0)}</strong></span>
@@ -425,7 +427,7 @@ export default function BrokersPage() {
               <Input value={defaultSymbol} onChange={(e) => setDefaultSymbol(e.target.value)} placeholder="Auto-discover or BTCUSDT,ETHUSDT" />
             </div>
             {selected.code === "mt5" && (
-              <div className="space-y-1.5 rounded-lg border border-border bg-canvas/50 p-2.5">
+              <div className="space-y-1.5 rounded-lg border border-border bg-elevated p-2.5">
                 <div className="flex items-center justify-between">
                   <Label className="mb-0">Vantage Markets Server Preset</Label>
                   <Badge variant={selected.metaapi_configured ? "profit" : "warn"} className="text-[10px]">

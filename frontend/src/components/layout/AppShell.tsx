@@ -214,7 +214,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                       "flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-[13px] font-medium transition-all duration-150",
                       active
                         ? group.activeBg
-                        : "text-muted hover:text-foreground hover:bg-elevated/80 border-l-2 border-transparent"
+                        : "text-muted hover:text-foreground hover:bg-elevated border-l-2 border-transparent"
                     )}
                   >
                     <Icon className={cn("h-4 w-4 shrink-0 transition-colors", active && group.iconActive)} />
@@ -308,7 +308,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             <button
               onClick={toggleTheme}
               aria-label="Toggle theme"
-              className="h-8 w-8 rounded-xl border border-border bg-canvas/60 flex items-center justify-center text-amber-500 dark:text-amber-300 hover:bg-elevated hover:border-indigo-400/40 transition-all"
+              className="h-8 w-8 rounded-xl border border-border bg-elevated flex items-center justify-center text-amber-500 dark:text-amber-300 hover:border-indigo-400/50 transition-all"
             >
               {theme === "dark" ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4 text-indigo-500" />}
             </button>

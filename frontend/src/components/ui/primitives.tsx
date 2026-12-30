@@ -16,10 +16,10 @@ export function Button({
     primary:
       "bg-gradient-to-r from-indigo-500 via-violet-500 to-cyan-500 text-white shadow-[0_6px_20px_-6px_rgba(99,102,241,0.6)] hover:brightness-110 active:scale-[0.98]",
     secondary:
-      "bg-elevated/90 text-foreground hover:bg-elevated border border-border hover:border-indigo-400/40 active:scale-[0.98]",
+      "bg-elevated text-foreground hover:opacity-90 border border-border hover:border-indigo-400/50 active:scale-[0.98]",
     outline:
-      "border border-border bg-surface/60 text-foreground hover:bg-elevated hover:border-indigo-400/45 active:scale-[0.98]",
-    ghost: "bg-transparent text-muted hover:text-foreground hover:bg-elevated/70",
+      "border border-border bg-surface text-foreground hover:bg-elevated hover:border-indigo-400/50 active:scale-[0.98]",
+    ghost: "bg-transparent text-muted hover:text-foreground hover:bg-elevated",
     danger:
       "bg-gradient-to-r from-rose-500 to-pink-600 text-white shadow-[0_6px_18px_-6px_rgba(244,63,94,0.55)] hover:brightness-110 active:scale-[0.98]",
   };
@@ -78,7 +78,7 @@ export function Input({ className, ...props }: React.InputHTMLAttributes<HTMLInp
   return (
     <input
       className={cn(
-        "h-9 w-full rounded-xl border border-border bg-canvas/80 px-3 text-sm text-foreground placeholder:text-muted/80 transition-all focus:outline-none focus:border-indigo-400/60 focus:ring-2 focus:ring-indigo-500/25",
+        "h-9 w-full rounded-xl border border-border bg-[var(--bg-input)] px-3 text-sm text-foreground placeholder:text-muted transition-all focus:outline-none focus:border-indigo-400 focus:ring-2 focus:ring-indigo-500/30",
         className
       )}
       {...props}
@@ -90,7 +90,7 @@ export function Textarea({ className, ...props }: React.TextareaHTMLAttributes<H
   return (
     <textarea
       className={cn(
-        "w-full rounded-xl border border-border bg-canvas/80 px-3 py-2 text-sm text-foreground placeholder:text-muted/80 transition-all focus:outline-none focus:border-indigo-400/60 focus:ring-2 focus:ring-indigo-500/25",
+        "w-full rounded-xl border border-border bg-[var(--bg-input)] px-3 py-2 text-sm text-foreground placeholder:text-muted transition-all focus:outline-none focus:border-indigo-400 focus:ring-2 focus:ring-indigo-500/30",
         className
       )}
       {...props}
@@ -102,7 +102,7 @@ export function Select({ className, ...props }: React.SelectHTMLAttributes<HTMLS
   return (
     <select
       className={cn(
-        "h-9 w-full rounded-xl border border-border bg-canvas/80 px-3 text-sm text-foreground transition-all focus:outline-none focus:border-indigo-400/60 focus:ring-2 focus:ring-indigo-500/25",
+        "h-9 w-full rounded-xl border border-border bg-[var(--bg-input)] px-3 text-sm text-foreground transition-all focus:outline-none focus:border-indigo-400 focus:ring-2 focus:ring-indigo-500/30",
         className
       )}
       {...props}
@@ -129,7 +129,7 @@ export function Badge({
     accent: "bg-indigo-500/15 text-indigo-600 dark:text-indigo-300 border border-indigo-400/35",
     cyan: "bg-cyan-500/15 text-cyan-600 dark:text-cyan-300 border border-cyan-400/35",
     violet: "bg-violet-500/15 text-violet-600 dark:text-violet-300 border border-violet-400/35",
-    outline: "border border-border text-muted bg-canvas/40",
+    outline: "border border-border text-muted bg-transparent",
   };
   return (
     <span
