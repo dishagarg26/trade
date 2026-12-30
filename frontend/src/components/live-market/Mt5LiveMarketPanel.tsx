@@ -272,7 +272,7 @@ export function Mt5LiveMarketPanel() {
       <div className="grid grid-cols-1 lg:grid-cols-4 gap-4">
         {/* Searchable Instrument Watchlist */}
         <Card className="lg:col-span-1 flex flex-col max-h-[600px]">
-          <CardHeader className="space-y-2 pb-2">
+          <CardHeader className="flex-col items-stretch space-y-2 pb-2">
             <div className="flex items-center justify-between">
               <CardTitle className="text-sm">Instruments ({symbolsData?.total ?? 0})</CardTitle>
               <Badge variant="outline" className="text-[10px]">1.5s Poll</Badge>

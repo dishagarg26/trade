@@ -833,8 +833,11 @@ def get_mt5_quotes(
         if wl:
             qry = qry.filter(Mt5Instrument.symbol.in_(wl))
         else:
-            qry = qry.filter(Mt5Instrument.is_selected.is_(True)).limit(30)
-    rows = qry.order_by(Mt5Instrument.symbol.asc()).all()
+            qry = qry.filter(Mt5Instrument.is_selected.is_(True))
+    rows = qry.order_by(Mt5Instrument.symbol.asc())
+    if not req_syms and not (s.get("market_watchlist") or []):
+        rows = rows.limit(30)
+    rows = rows.all()
     now = datetime.now(timezone.utc)
     cached_q = cache.get(f"mt5mkt:q:{conn.id}") or {}
     acct_snap = cache.get(f"mt5mkt:acct:{conn.id}") or s.get("market_account_snapshot") or None

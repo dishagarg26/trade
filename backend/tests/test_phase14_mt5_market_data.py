@@ -169,6 +169,9 @@ def test_symbols_quotes_stale_states_and_command_queue_end_to_end():
 
     live_q = client.get("/api/v1/mt5-market/quotes?symbols=XAUUSD%2B", headers=h).json()
     assert live_q["feed_state"] == "live"
+    # Regression test: GET /quotes WITHOUT ?symbols= must return 200 (never order_by-after-limit 500!)
+    all_q = client.get("/api/v1/mt5-market/quotes", headers=h)
+    assert all_q.status_code == 200 and len(all_q.json()["quotes"]) >= 1
     assert live_q["quotes"][0]["bid"] == 2621.5
     assert live_q["quotes"][0]["ask"] == 2621.68
     assert abs(live_q["quotes"][0]["spread_price"] - 0.18) < 0.001
