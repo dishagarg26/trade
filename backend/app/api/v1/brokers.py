@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 from app.api.v1.helpers import invalidate_user_cache, recalculate_account_balance
 from app.core.config import get_settings
 from app.core.database import get_db
-from app.core.deps import get_current_user, log_audit
+from app.core.deps import get_current_user, is_sandbox_demo_user, log_audit
 from app.core.security import decrypt_secret, encrypt_secret, mask_secret
 from app.models.entities import (
     BrokerConnection,
@@ -66,6 +66,11 @@ class BridgeIngestPayload(BaseModel):
     open_positions: Optional[list[dict[str, Any]]] = None
     deals: Optional[list[dict[str, Any]]] = None  # Canonical raw MT5 deals (trading + cash flows)
     trades: list[dict[str, Any]] = []  # Legacy pre-paired trades fallback
+    sync_run_id: Optional[str] = None
+    batch_index: Optional[int] = None
+    batch_total: Optional[int] = None
+    is_final_batch: bool = True
+    had_batch_failures: bool = False
 
 
 class BridgeDownloadRequest(BaseModel):
@@ -130,34 +135,69 @@ def _find_connection_by_bridge_key(db: Session, x_bridge_key: Optional[str]) -> 
     raise HTTPException(status_code=401, detail="Invalid or revoked Bridge Key.")
 
 
+def _forbid_sandbox_demo(user: User) -> None:
+    if is_sandbox_demo_user(user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Public synthetic sandbox accounts cannot connect real brokerage accounts.",
+        )
+
+
 def _validate_mt5_account_identity(
     conn: BrokerConnection,
     account_metrics: Optional[dict[str, Any]],
-) -> tuple[bool, str]:
-    """Enforce strict MT5 account login & server identity matching on bridge payloads."""
-    if not account_metrics:
-        return True, ""
+    require_identity: bool = True,
+) -> tuple[bool, int, str]:
+    """Enforce mandatory MT5 account login & server identity validation on bridge payloads.
+
+    Returns `(ok, http_status_if_failed, error_message)`.
+    """
+    is_mt5 = (conn.broker_code or "").lower() == "mt5"
+    got_login = str((account_metrics or {}).get("login") or "").strip()
+    got_server = str((account_metrics or {}).get("server") or "").strip()
+
+    if is_mt5 and require_identity:
+        if not account_metrics or not got_login or not got_server:
+            return False, 422, (
+                "Missing mandatory MT5 identity: bridge payload must include "
+                "account_metrics.login and account_metrics.server."
+            )
+
     if not conn.encrypted_credentials:
-        return True, ""
+        if is_mt5 and require_identity:
+            return False, 409, (
+                "MT5 connection is missing configured login/server credentials. "
+                "Configure both Account Login and Broker Server in Edit before syncing."
+            )
+        return True, 200, ""
+
     try:
         creds = json.loads(decrypt_secret(conn.encrypted_credentials) or "{}")
     except Exception:
-        return True, ""
+        if is_mt5 and require_identity:
+            return False, 409, "Unable to decrypt MT5 connection credentials for identity verification."
+        return True, 200, ""
+
     expected_login = str(creds.get("login") or "").strip()
     expected_server = str(creds.get("server") or "").strip()
-    got_login = str(account_metrics.get("login") or "").strip()
-    got_server = str(account_metrics.get("server") or "").strip()
+
+    if is_mt5 and require_identity and (not expected_login or not expected_server):
+        return False, 409, (
+            "MT5 connection is missing bound Account Login or Broker Server. "
+            "Configure both in Edit to enforce strict identity verification."
+        )
+
     if expected_login and got_login and expected_login != got_login:
-        return False, (
+        return False, 409, (
             f"MT5 account identity mismatch: connection expects login #{expected_login}, "
             f"but bridge reported #{got_login}. Refusing to ingest."
         )
     if expected_server and got_server and expected_server.lower() != got_server.lower():
-        return False, (
+        return False, 409, (
             f"MT5 server identity mismatch: connection expects '{expected_server}', "
             f"but bridge reported '{got_server}'. Update server in Edit if this is intentional."
         )
-    return True, ""
+    return True, 200, ""
 
 
 def _count_imported_trades(db: Session, c: BrokerConnection) -> int:
@@ -301,7 +341,8 @@ def _persist_normalized_trades(
             already_canon = (
                 db.query(TradeExecution.id)
                 .filter(
-                    TradeExecution.user_id == conn.user_id,
+                    TradeExecution.account_id == acct.id,
+                    TradeExecution.broker_code == conn.broker_code,
                     TradeExecution.external_exec_id == f"{conn.broker_code}:deal:{raw_ticket}",
                 )
                 .first()
@@ -379,6 +420,8 @@ def _persist_normalized_trades(
         db.flush()
         db.add(TradeExecution(
             user_id=conn.user_id,
+            account_id=acct.id,
+            broker_code=conn.broker_code,
             trade_id=t.id,
             side="buy" if direction == "long" else "sell",
             execution_role="entry",
@@ -393,6 +436,8 @@ def _persist_normalized_trades(
         if is_closed and exit_px is not None:
             db.add(TradeExecution(
                 user_id=conn.user_id,
+                account_id=acct.id,
+                broker_code=conn.broker_code,
                 trade_id=t.id,
                 side="sell" if direction == "long" else "buy",
                 execution_role="exit",
@@ -515,6 +560,7 @@ def list_connections(user: User = Depends(get_current_user), db: Session = Depen
 
 @router.post("/connections", status_code=status.HTTP_201_CREATED)
 def create_connection(payload: BrokerConnectRequest, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    _forbid_sandbox_demo(user)
     try:
         adapter = get_broker_adapter(payload.broker_code)
     except ValueError as exc:
@@ -554,6 +600,7 @@ def update_connection_settings(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    _forbid_sandbox_demo(user)
     conn = db.query(BrokerConnection).filter(BrokerConnection.id == conn_id, BrokerConnection.user_id == user.id).first()
     if not conn:
         raise HTTPException(status_code=404, detail="Broker connection not found.")
@@ -621,6 +668,7 @@ def _resolve_ingest_url(request: Request) -> str:
 @router.post("/connections/{conn_id}/bridge-key")
 def generate_bridge_key(conn_id: str, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     """Generate (or rotate) a 256-bit real-time push Bridge Key (only SHA-256 hash stored)."""
+    _forbid_sandbox_demo(user)
     conn = db.query(BrokerConnection).filter(BrokerConnection.id == conn_id, BrokerConnection.user_id == user.id).first()
     if not conn:
         raise HTTPException(status_code=404, detail="Broker connection not found.")
@@ -751,11 +799,11 @@ def bridge_heartbeat(
     """Receive read-only heartbeat + live account snapshot with strict MT5 account identity validation."""
     response.headers["Cache-Control"] = "no-store, private"
     conn = _find_connection_by_bridge_key(db, x_bridge_key)
-    id_ok, id_err = _validate_mt5_account_identity(conn, payload.account_metrics)
+    id_ok, id_status, id_err = _validate_mt5_account_identity(conn, payload.account_metrics, require_identity=True)
     if not id_ok:
         conn.last_error = id_err
         db.commit()
-        raise HTTPException(status_code=409, detail=id_err)
+        raise HTTPException(status_code=id_status, detail=id_err)
 
     now = datetime.now(timezone.utc)
     _merge_runtime_telemetry(
@@ -774,9 +822,11 @@ def bridge_heartbeat(
         "status": "verified",
         "status_label": STATUS_LABELS["verified"],
         "bridge_alive": True,
-        "identity_verified": bool(payload.account_metrics and payload.account_metrics.get("login")),
+        "identity_verified": bool(payload.account_metrics and payload.account_metrics.get("login") and payload.account_metrics.get("server")),
         "last_heartbeat_at": now.isoformat(),
-        "sync_cursor_at": s.get("sync_cursor_at"),
+        "sync_cursor_at": s.get("sync_cursor_at") or s.get("last_committed_deal_at"),
+        "last_committed_deal_at": s.get("last_committed_deal_at"),
+        "last_committed_deal_id": s.get("last_committed_deal_id"),
         "oldest_open_position_at": s.get("oldest_open_position_at"),
         "imported_trade_count": _count_imported_trades(db, conn),
     }
@@ -792,18 +842,19 @@ def ingest_from_bridge(
     """Real-time webhook ingest supporting canonical raw `deals` (preferred) & legacy `trades`."""
     response.headers["Cache-Control"] = "no-store, private"
     conn = _find_connection_by_bridge_key(db, x_bridge_key)
-    id_ok, id_err = _validate_mt5_account_identity(conn, payload.account_metrics)
+    id_ok, id_status, id_err = _validate_mt5_account_identity(conn, payload.account_metrics, require_identity=True)
     if not id_ok:
         conn.last_error = id_err
         db.add(BrokerSyncLog(
             user_id=conn.user_id, connection_id=conn.id, broker_code=conn.broker_code,
-            status="failed", symbol="IDENTITY_MISMATCH", sync_mode=payload.source[:32],
+            status="failed", symbol="IDENTITY_MISMATCH" if id_status == 409 else "IDENTITY_MISSING",
+            sync_mode=payload.source[:32],
             fetched_count=len(payload.deals or payload.trades), imported_count=0,
             skipped_duplicates=0, error_message=id_err,
             started_at=datetime.now(timezone.utc), completed_at=datetime.now(timezone.utc),
         ))
         db.commit()
-        raise HTTPException(status_code=409, detail=id_err)
+        raise HTTPException(status_code=id_status, detail=id_err)
 
     started = datetime.now(timezone.utc)
     if payload.deals is not None:
@@ -820,6 +871,8 @@ def ingest_from_bridge(
             "trades_created": canon["trades_created"],
             "trades_updated": canon["trades_updated"],
             "oldest_open_position_at": canon["oldest_open_position_at"],
+            "last_committed_deal_at": canon["last_committed_deal_at"],
+            "last_committed_deal_id": canon["last_committed_deal_id"],
             "orphan_exit_positions": canon["orphan_exit_positions"],
         }
     else:
@@ -830,7 +883,13 @@ def ingest_from_bridge(
     completed = datetime.now(timezone.utc)
     merged = dict(conn.settings_json or {})
     merged["last_heartbeat_at"] = completed.isoformat()
-    merged["sync_cursor_at"] = completed.isoformat()
+
+    # Phase 13: NEVER advance sync_cursor_at to wall-clock time!
+    # Advance strictly to the highest committed broker deal timestamp & ticket ID.
+    if payload.deals is not None and extra_canon.get("last_committed_deal_at"):
+        merged["sync_cursor_at"] = extra_canon["last_committed_deal_at"]
+        merged["last_committed_deal_at"] = extra_canon["last_committed_deal_at"]
+        merged["last_committed_deal_id"] = extra_canon["last_committed_deal_id"]
     if extra_canon.get("oldest_open_position_at") is not None:
         merged["oldest_open_position_at"] = extra_canon["oldest_open_position_at"]
     elif payload.deals is not None:
@@ -841,17 +900,41 @@ def ingest_from_bridge(
         merged["account_metrics"] = payload.account_metrics
     if payload.open_positions is not None:
         merged["open_positions"] = payload.open_positions[:100]
+
+    sync_failed = bool(payload.had_batch_failures)
+    if sync_failed or not payload.is_final_batch:
+        merged["pending_sync_run"] = {
+            "sync_run_id": payload.sync_run_id,
+            "batch_index": payload.batch_index,
+            "batch_total": payload.batch_total,
+            "had_batch_failures": sync_failed,
+            "updated_at": completed.isoformat(),
+        }
+    elif not warn_msg:
+        merged.pop("pending_sync_run", None)
     conn.settings_json = merged
 
-    if not warn_msg:
-        conn.last_sync_at = completed
+    if sync_failed:
+        fail_msg = warn_msg or "One or more import batches failed during synchronization; sync cursor retained at last committed broker deal."
         conn.status = "verified"
-        conn.last_error = ""
-        log_status = "completed"
-    else:
+        conn.last_error = fail_msg
+        log_status = "partial"
+        final_msg = fail_msg
+        ok_flag = False
+    elif warn_msg:
         conn.status = "verified"
         conn.last_error = warn_msg
         log_status = "partial"
+        final_msg = warn_msg
+        ok_flag = False
+    else:
+        if payload.is_final_batch:
+            conn.last_sync_at = completed
+        conn.status = "verified"
+        conn.last_error = ""
+        log_status = "completed" if payload.is_final_batch else "in_progress"
+        final_msg = f"Ingested {imported} record(s) in real time ({skipped} duplicates skipped)."
+        ok_flag = True
 
     db.add(BrokerSyncLog(
         user_id=conn.user_id,
@@ -863,24 +946,27 @@ def ingest_from_bridge(
         fetched_count=fetched_count,
         imported_count=imported,
         skipped_duplicates=skipped,
-        error_message=warn_msg,
+        error_message=final_msg if not ok_flag else "",
         started_at=started,
         completed_at=completed,
     ))
     db.commit()
     return {
-        "ok": not warn_msg,
+        "ok": ok_flag,
         "status": conn.status,
         "status_label": STATUS_LABELS.get(conn.status, conn.status),
+        "log_status": log_status,
         "bridge_alive": True,
         "last_heartbeat_at": completed.isoformat(),
-        "sync_cursor_at": completed.isoformat(),
+        "sync_cursor_at": merged.get("sync_cursor_at"),
+        "last_committed_deal_at": merged.get("last_committed_deal_at"),
+        "last_committed_deal_id": merged.get("last_committed_deal_id"),
         "fetched_count": fetched_count,
         "imported_count": imported,
         "skipped_duplicates": skipped,
         "imported_trade_count": _count_imported_trades(db, conn),
         **extra_canon,
-        "message": warn_msg or f"Ingested {imported} record(s) in real time ({skipped} duplicates skipped).",
+        "message": final_msg,
     }
 
 
@@ -905,6 +991,7 @@ async def import_mt_statement(
     db: Session = Depends(get_db),
 ):
     """Direct 1-click upload for MT4/MT5 Detailed HTML Statement exports."""
+    _forbid_sandbox_demo(user)
     conn = db.query(BrokerConnection).filter(BrokerConnection.id == conn_id, BrokerConnection.user_id == user.id).first()
     if not conn:
         raise HTTPException(status_code=404, detail="Broker connection not found.")
@@ -954,6 +1041,7 @@ async def import_mt_statement(
 
 @router.post("/connections/{conn_id}/test")
 def test_connection(conn_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    _forbid_sandbox_demo(user)
     conn = db.query(BrokerConnection).filter(BrokerConnection.id == conn_id, BrokerConnection.user_id == user.id).first()
     if not conn:
         raise HTTPException(status_code=404, detail="Broker connection not found.")
@@ -1001,6 +1089,7 @@ def sync_connection(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    _forbid_sandbox_demo(user)
     conn = db.query(BrokerConnection).filter(BrokerConnection.id == conn_id, BrokerConnection.user_id == user.id).first()
     if not conn:
         raise HTTPException(status_code=404, detail="Broker connection not found.")
@@ -1014,6 +1103,7 @@ def sync_connection(
 
 @router.post("/connections/{conn_id}/refresh-token")
 def refresh_connection_token(conn_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    _forbid_sandbox_demo(user)
     conn = db.query(BrokerConnection).filter(BrokerConnection.id == conn_id, BrokerConnection.user_id == user.id).first()
     if not conn:
         raise HTTPException(status_code=404, detail="Broker connection not found.")

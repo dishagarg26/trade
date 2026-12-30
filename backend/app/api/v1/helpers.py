@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from app.core.cache import cache
 from app.models.entities import (
     AccountTransaction,
+    BrokerDeal,
     Strategy,
     Tag,
     Trade,
@@ -66,6 +67,92 @@ def invalidate_user_cache(user_id: str) -> None:
     cache.delete_prefix(f"rep:{user_id}:")
 
 
+def effective_initial_balance(db: Session, account: TradingAccount) -> Decimal:
+    """Return initial balance baseline without double-counting imported canonical broker deposits.
+
+    Handles both initial deposits AND subsequent deposits accurately:
+    - If canonical broker cash-flow deposit deals exist AND the earliest canonical deposit
+      is on/before the earliest canonical trading deal (or no trading deals exist yet),
+      the broker deposit history already includes the opening deposit -> return 0 (without
+      mutating stored `account.initial_balance`).
+    - If canonical deposit deals exist ONLY strictly after the earliest trading deal
+      (subsequent mid-history deposits without the opening deposit), keep `account.initial_balance`
+      so opening capital is never lost.
+    """
+    from sqlalchemy import func
+
+    first_canon_deposit_at = (
+        db.query(func.min(AccountTransaction.occurred_at))
+        .filter(
+            AccountTransaction.account_id == account.id,
+            AccountTransaction.tx_type == "deposit",
+            AccountTransaction.source.like("%_deal"),
+        )
+        .scalar()
+    )
+    if first_canon_deposit_at is None:
+        return to_decimal(account.initial_balance)
+
+    first_trade_deal_at = (
+        db.query(func.min(BrokerDeal.executed_at))
+        .filter(
+            BrokerDeal.account_id == account.id,
+            BrokerDeal.is_cash_flow.is_(False),
+        )
+        .scalar()
+    )
+    if first_trade_deal_at is None:
+        return Decimal("0")
+
+    dep_utc = first_canon_deposit_at if first_canon_deposit_at.tzinfo else first_canon_deposit_at.replace(tzinfo=timezone.utc)
+    trd_utc = first_trade_deal_at if first_trade_deal_at.tzinfo else first_trade_deal_at.replace(tzinfo=timezone.utc)
+    if dep_utc <= trd_utc:
+        return Decimal("0")
+    return to_decimal(account.initial_balance)
+
+
+def compute_open_position_costs(db: Session, account_id: str, trades: list[Trade]) -> Decimal:
+    """Compute commissions, fees, and swaps charged on open/remaining legs not yet in realized net_pnl.
+
+    Sign convention: commissions & fees are positive costs; swap is signed (MT5: negative = paid,
+    positive = credit). So broker-balance cost deduction = abs(comm) + abs(fee) - swap.
+    """
+    total = Decimal("0")
+    partial_pos_ids: dict[str, Trade] = {}
+    for t in trades:
+        if t.status == "open":
+            # Canonical broker open trades keep net_pnl == 0 until closed; legacy manual/v2 open
+            # trades may already include -(comm+fees) inside net_pnl — never double-deduct those.
+            if to_decimal(t.net_pnl) == Decimal("0"):
+                total += abs(to_decimal(t.commissions)) + abs(to_decimal(t.fees)) - to_decimal(t.swap_charges)
+        elif t.status == "partial" and t.external_id and "-pos-" in t.external_id:
+            seg_key = t.external_id.split("-pos-", 1)[1]
+            base_pos_id = seg_key.split("-r", 1)[0]
+            partial_pos_ids[base_pos_id] = t
+    if partial_pos_ids:
+        deals = (
+            db.query(BrokerDeal)
+            .filter(
+                BrokerDeal.account_id == account_id,
+                BrokerDeal.is_cash_flow.is_(False),
+                BrokerDeal.position_id.in_(list(partial_pos_ids.keys())),
+            )
+            .all()
+        )
+        by_pos: dict[str, Decimal] = {}
+        for d in deals:
+            pid = d.position_id or ""
+            by_pos[pid] = by_pos.get(pid, Decimal("0")) + (
+                abs(to_decimal(d.commission)) + abs(to_decimal(d.fee)) - to_decimal(d.swap)
+            )
+        for pid, t in partial_pos_ids.items():
+            if pid in by_pos:
+                realized_cost = abs(to_decimal(t.commissions)) + abs(to_decimal(t.fees)) - to_decimal(t.swap_charges)
+                rem = by_pos[pid] - realized_cost
+                total += rem
+    return total
+
+
 def recalculate_account_balance(db: Session, account_id: str, user_id: str) -> Decimal:
     account = (
         db.query(TradingAccount)
@@ -87,7 +174,9 @@ def recalculate_account_balance(db: Session, account_id: str, user_id: str) -> D
         .all()
     )
     realized = sum((to_decimal(t.net_pnl) for t in trades if t.status in ("closed", "partial")), Decimal("0"))
-    account.current_balance = to_decimal(account.initial_balance) + cf_total + realized
+    open_costs = compute_open_position_costs(db, account_id, trades)
+    eff_init = effective_initial_balance(db, account)
+    account.current_balance = eff_init + cf_total + realized - open_costs
     db.flush()
     return account.current_balance
 
@@ -348,8 +437,8 @@ def get_initial_balance_and_flows(
     acct_ccy = {a.id: (a.currency or "USD").upper() for a in accounts}
     init_bal = sum(
         (
-            convert_to_base_currency(to_decimal(a.initial_balance), acct_ccy[a.id], base_currency)
-            if base_currency else to_decimal(a.initial_balance)
+            convert_to_base_currency(effective_initial_balance(db, a), acct_ccy[a.id], base_currency)
+            if base_currency else effective_initial_balance(db, a)
             for a in accounts
         ),
         Decimal("0"),

@@ -100,10 +100,11 @@ def test_mt5_realtime_bridge_ingest_dedup_and_balance():
         "gross_pnl": "500.0",
         "net_pnl": "491.5",
     }
-    p1 = client.post("/api/v1/brokers/ingest", json={"source": "mt5_python_agent", "trades": [deal]}, headers={"X-Bridge-Key": bkey})
+    mt5_id = {"login": "123456", "server": "ICMarkets-Live"}
+    p1 = client.post("/api/v1/brokers/ingest", json={"source": "mt5_python_agent", "account_metrics": mt5_id, "trades": [deal]}, headers={"X-Bridge-Key": bkey})
     assert p1.status_code == 200 and p1.json()["imported_count"] == 1
     # Duplicate push skipped
-    p2 = client.post("/api/v1/brokers/ingest", json={"source": "mt5_python_agent", "trades": [deal]}, headers={"X-Bridge-Key": bkey})
+    p2 = client.post("/api/v1/brokers/ingest", json={"source": "mt5_python_agent", "account_metrics": mt5_id, "trades": [deal]}, headers={"X-Bridge-Key": bkey})
     assert p2.status_code == 200 and p2.json()["imported_count"] == 0 and p2.json()["skipped_duplicates"] == 1
 
     # Account balance reflects closed net P&L (10000 + 491.5 = 10491.5)

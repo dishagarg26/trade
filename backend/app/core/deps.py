@@ -84,7 +84,34 @@ def get_current_user(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="User not found or inactive",
         )
+    # Phase 13: immediate access-token revocation on password change/reset or logout-all
+    tok_ver = int(payload.get("tv", 0))
+    if tok_ver != int(getattr(user, "token_version", 0) or 0):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Session invalidated. Please sign in again.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    pwd_changed = getattr(user, "password_changed_at", None)
+    if pwd_changed is not None and payload.get("iat") is not None:
+        from datetime import timezone as _tz
+        changed_ts = int((pwd_changed if pwd_changed.tzinfo else pwd_changed.replace(tzinfo=_tz.utc)).timestamp())
+        if int(payload["iat"]) < changed_ts:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Session invalidated by password update. Please sign in again.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
     return user
+
+
+def is_sandbox_demo_user(user) -> bool:
+    """Strictly identify public synthetic-only sandbox accounts blocked from real brokers."""
+    if user is None:
+        return False
+    role = str(getattr(user, "role", "") or "").lower().strip()
+    email = str(getattr(user, "email", "") or "").lower().strip()
+    return role == "sandbox_demo" or email == "sandbox.demo@edgeledger.app"
 
 
 def log_audit(

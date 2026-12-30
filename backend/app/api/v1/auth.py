@@ -113,8 +113,9 @@ def _serialize_user(user: User) -> dict:
 
 
 def _issue_session(db: Session, user: User, response: Response) -> dict:
-    access = create_access_token(user.id)
-    refresh = create_refresh_token(user.id)
+    tv = int(getattr(user, "token_version", 0) or 0)
+    access = create_access_token(user.id, extra={"tv": tv})
+    refresh = create_refresh_token(user.id, extra={"tv": tv})
     db.add(AuthToken(
         user_id=user.id,
         token_hash=hash_token(refresh),
@@ -242,6 +243,8 @@ def refresh_token(payload: RefreshRequest, request: Request, response: Response,
     user = db.query(User).filter(User.id == decoded["sub"], User.is_active.is_(True)).first()
     if not user:
         raise HTTPException(status_code=401, detail="User not found.")
+    if int(decoded.get("tv", 0)) != int(getattr(user, "token_version", 0) or 0):
+        raise HTTPException(status_code=401, detail="Refresh token invalidated by password change.")
     return _issue_session(db, user, response)
 
 
@@ -349,19 +352,21 @@ def reset_password(payload: ResetPasswordRequest, db: Session = Depends(get_db))
     if not user:
         raise HTTPException(status_code=404, detail="User not found.")
     user.password_hash = hash_password(payload.new_password)
+    user.token_version = int(getattr(user, "token_version", 0) or 0) + 1
+    user.password_changed_at = now
     record.used_at = now
-    # Security: revoke ALL active refresh tokens for this user after password reset!
+    # Security: revoke ALL active refresh tokens AND invalidate existing JWT access tokens immediately!
     revoked = db.query(AuthToken).filter(
         AuthToken.user_id == user.id,
         AuthToken.token_type == "refresh",
         AuthToken.used_at.is_(None),
     ).update({"used_at": now}, synchronize_session=False)
-    log_audit(db, user.id, "auth.reset_password", "user", user.id, {"revoked_sessions": revoked})
+    log_audit(db, user.id, "auth.reset_password", "user", user.id, {"revoked_sessions": revoked, "token_version": user.token_version})
     db.commit()
     email_res = send_password_changed_notice(user.email, user.full_name)
     return {
         "ok": True,
-        "message": "Password updated successfully. Active sessions have been signed out.",
+        "message": "Password updated successfully. All active access and refresh sessions have been invalidated.",
         "revoked_sessions": revoked,
         "email_delivery_status": email_res["status"],
     }
@@ -377,15 +382,42 @@ def change_password(
         raise HTTPException(status_code=400, detail="Current password is incorrect.")
     now = datetime.now(timezone.utc)
     user.password_hash = hash_password(payload.new_password)
+    user.token_version = int(getattr(user, "token_version", 0) or 0) + 1
+    user.password_changed_at = now
     revoked = db.query(AuthToken).filter(
         AuthToken.user_id == user.id,
         AuthToken.token_type == "refresh",
         AuthToken.used_at.is_(None),
     ).update({"used_at": now}, synchronize_session=False)
-    log_audit(db, user.id, "auth.change_password", "user", user.id, {"revoked_sessions": revoked})
+    log_audit(db, user.id, "auth.change_password", "user", user.id, {"revoked_sessions": revoked, "token_version": user.token_version})
     db.commit()
     send_password_changed_notice(user.email, user.full_name)
-    return {"ok": True, "message": "Password changed and active sessions revoked.", "revoked_sessions": revoked}
+    return {
+        "ok": True,
+        "message": "Password changed and all active access and refresh sessions revoked.",
+        "revoked_sessions": revoked,
+    }
+
+
+@router.post("/logout-all")
+def logout_all_sessions(
+    response: Response,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Immediately invalidate every active access & refresh token for this user."""
+    now = datetime.now(timezone.utc)
+    user.token_version = int(getattr(user, "token_version", 0) or 0) + 1
+    revoked = db.query(AuthToken).filter(
+        AuthToken.user_id == user.id,
+        AuthToken.token_type == "refresh",
+        AuthToken.used_at.is_(None),
+    ).update({"used_at": now}, synchronize_session=False)
+    log_audit(db, user.id, "auth.logout_all", "user", user.id, {"revoked_sessions": revoked, "token_version": user.token_version})
+    db.commit()
+    response.delete_cookie("edgeledger_access")
+    response.delete_cookie("edgeledger_refresh")
+    return {"ok": True, "revoked_sessions": revoked}
 
 
 @router.get("/oauth/google/status")

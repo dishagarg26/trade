@@ -22,7 +22,7 @@
 
 Auditing the real 1,009 historical MT5 rows on `preview/feat/financial-integrity-v2` revealed:
 - **1,009 / 1,009 (100%)** existing trades were imported by Bridge Agent **v2.0** with `external_id = "mt5-deal-<exit_ticket>"` (and `notes = "MT5 position #<pos_id> (deals: <in>,<out>)"`).
-- Without an upgrade bridge, Bridge Agent **v3.0** (which keys canonical positions as `"mt5-pos-<pos_id>"`) would have computed different `dedup_hash` values and **duplicated all 1,009 trades** (`+$711.82` → `+$1,423.64`) and doubled `trade_executions` (`2,018` → `4,036`).
+- Without an upgrade bridge, Bridge Agent **v3.0** (which keys canonical positions as `"mt5-pos-<pos_id>"`) would have computed different `dedup_hash` values and **duplicated all 1,009 trades** (doubling realized P&L) and doubled `trade_executions` (`2,018` → `4,036`).
 
 ### Fix Applied (on `feat/financial-integrity-v2`)
 1. **`mt5_ledger_service.py`:** Before inserting a canonical `mt5-pos-<pos_id>` trade, checks existing `(account_id, user_id)` rows for legacy `mt5-deal-<deal_id>`, `mt5-open-<pos_id>`, or `MT5 position #<pos_id> ` in `notes`. Upgrades the row **in place** to canonical `external_id`/`dedup_hash`, **preserves** user notes/strategy/tags/emotions/mistakes/ratings, and replaces legacy synthetic `:in`/`:out` `trade_executions` with canonical `mt5:deal:<deal_id>` rows.
@@ -36,7 +36,7 @@ Auditing the real 1,009 historical MT5 rows on `preview/feat/financial-integrity
 | Table | Before Migration | After Migration (`d42b8e1f9a04`) | Preserved? |
 |---|---|---|---|
 | `users` | `1` | `1` | YES |
-| `trading_accounts` | `1` (`D2`) | `1` (`D2`) | YES |
+| `trading_accounts` | `1` (`[REDACTED_ACCOUNT]`) | `1` (`[REDACTED_ACCOUNT]`) | YES |
 | `trades` | `1,009` | `1,009` | YES |
 | `trade_executions` | `2,018` | `2,018` | YES |
 | `strategies` | `3` | `3` | YES |
@@ -54,20 +54,20 @@ Auditing the real 1,009 historical MT5 rows on `preview/feat/financial-integrity
 
 ---
 
-## 4. Real Account `D2` Broker Statement Reconciliation Audit
+## 4. Broker Statement Reconciliation Audit (Private Values Redacted)
 
 | Metric | Value | Source / Audit Explanation |
 |---|---|---|
-| Account / Broker | `D2` · `VantageMarkets-Live 15` (login `35084045`, USD) | Live snapshot from Bridge Agent v2.0 |
+| Account / Broker | `[REDACTED_ACCOUNT]` · `VantageMarkets-Live 15` (login `[REDACTED_LOGIN]`, USD) | Live snapshot from Bridge Agent v2.0 |
 | Historical Trades (Oct 1 – Dec 21, 2026) | `1,009` closed (`0` open, `0` partial) | 100% carry `MT5 position #<id>` for seamless v2→v3 upgrade |
-| Realized Gross P&L | `+$711.82` | Sum of `gross_pnl` across 1,009 closed trades |
-| Commissions / Fees / Swaps | `$0.00 / $0.00 / $0.00` | Verify against Vantage statement when v3.0 raw deals import |
-| Realized Net P&L | `+$711.82` | Exact match with `gross_pnl` (`$0.00` drift) |
-| Initial Balance (EdgeLedger `D2`) | `$500.00` | Manually configured account baseline |
-| Recorded `current_balance` | `$1,211.82` | `$500.00 + $711.82` |
+| Realized Gross P&L | `[REDACTED_AMOUNT]` | Sum of `gross_pnl` across 1,009 closed trades |
+| Commissions / Fees / Swaps | `[REDACTED_AMOUNT]` | Verify against broker statement when canonical raw deals import |
+| Realized Net P&L | `[REDACTED_AMOUNT]` | Exact match with `gross_pnl` (`$0.00` drift) |
+| Initial Balance (Configured Baseline) | `[REDACTED_AMOUNT]` | Manually configured account baseline |
+| Recorded `current_balance` | `[REDACTED_AMOUNT]` | Configured baseline + realized net P&L |
 | `account_transactions` (Cash Flows) | `0` rows | **Gap:** Agent v2.0 ignored `DEAL_TYPE_BALANCE=2` deposits/withdrawals |
-| Broker-Reported Balance / Equity | **`$1.01 USD` / `$1.01 USD`** | Reported by MT5 `account_info()` (leverage `2000`, `0` open positions) |
-| **Explained Balance Drift** | **`-$1,210.81 USD`** | Caused by unimported MT5 deposits/withdrawals (and any deals older than 90d window) — **will auto-reconcile once Bridge Agent v3.0 runs `LOOKBACK_DAYS=365` canonical deal ingest** |
+| Broker-Reported Balance / Equity | **`[REDACTED_AMOUNT]`** | Reported by MT5 `account_info()` (0 open positions) |
+| **Explained Balance Drift** | **`[REDACTED_AMOUNT]`** | Caused by unimported MT5 deposits/withdrawals (and any deals older than 90d window) — **reconciles only once full canonical deal history imports** |
 
 ---
 
