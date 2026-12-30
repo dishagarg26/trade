@@ -213,7 +213,7 @@ export default function ProgressPage() {
               onClick={() => setTab("tracker")}
               className={cn(
                 "px-3 py-1.5 rounded-md font-medium inline-flex items-center gap-1.5 transition-colors",
-                tab === "tracker" ? "bg-accent text-white" : "text-muted hover:text-foreground"
+                tab === "tracker" ? "bg-[#00D9C0] text-[#06211E] font-semibold" : "text-muted hover:text-foreground"
               )}
             >
               <Target className="h-3.5 w-3.5" /> Tracker
@@ -222,7 +222,7 @@ export default function ProgressPage() {
               onClick={() => setTab("analytics")}
               className={cn(
                 "px-3 py-1.5 rounded-md font-medium inline-flex items-center gap-1.5 transition-colors",
-                tab === "analytics" ? "bg-accent text-white" : "text-muted hover:text-foreground"
+                tab === "analytics" ? "bg-[#00D9C0] text-[#06211E] font-semibold" : "text-muted hover:text-foreground"
               )}
             >
               <BarChart3 className="h-3.5 w-3.5" /> Analytics

@@ -65,7 +65,7 @@ export function TradeTargetWidget({ accountId }: { accountId?: string }) {
 
             <div className="h-3 rounded-full bg-elevated overflow-hidden border border-border">
               <div
-                className="h-full bg-gradient-to-r from-indigo-500 via-violet-500 to-cyan-400 transition-all"
+                className="h-full bg-[#00D9C0] transition-all"
                 style={{ width: `${t.progress_pct}%` }}
               />
             </div>

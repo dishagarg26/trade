@@ -70,7 +70,10 @@ export default function DailyRoutinesPage() {
 
   const [day, setDay] = useState(searchParams.get("date") || todayIso());
   const [accountId, setAccountId] = useState("");
-  const [tab, setTab] = useState<"start" | "report" | "eod">("start");
+  const initialTab = searchParams.get("tab");
+  const [tab, setTab] = useState<"start" | "report" | "eod">(
+    initialTab === "report" || initialTab === "eod" ? initialTab : "start"
+  );
 
   // Start My Day state
   const [marketOutlook, setMarketOutlook] = useState("");
@@ -114,6 +117,8 @@ export default function DailyRoutinesPage() {
   useEffect(() => {
     const p = searchParams.get("date");
     if (p && /^\d{4}-\d{2}-\d{2}$/.test(p)) setDay(p);
+    const t = searchParams.get("tab");
+    if (t === "start" || t === "report" || t === "eod") setTab(t);
   }, [searchParams]);
 
   const { data: accounts = [] } = useQuery({

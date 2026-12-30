@@ -417,8 +417,8 @@ export function TradeTargetPlanner() {
                     setCalMonth(anchor.getMonth() + 1);
                   }}
                   className={cn(
-                    "text-left rounded-2xl border p-4 space-y-2.5 transition-all card-aurora",
-                    selected ? "border-cyan-400 ring-1 ring-cyan-400/40" : "border-border hover:border-indigo-400/60"
+                    "text-left rounded-[10px] border p-4 space-y-2.5 transition-colors bg-surface",
+                    selected ? "border-[#00D9C0] ring-1 ring-[#00D9C0]/30" : "border-border hover:border-border-strong"
                   )}
                 >
                   <div className="flex items-start justify-between gap-2">
@@ -437,7 +437,7 @@ export function TradeTargetPlanner() {
                   </div>
                   <div className="h-2 rounded-full bg-elevated overflow-hidden">
                     <div
-                      className="h-full bg-gradient-to-r from-indigo-500 via-violet-500 to-cyan-400 transition-all"
+                      className="h-full bg-[#00D9C0] transition-all"
                       style={{ width: `${t.progress_pct}%` }}
                     />
                   </div>
@@ -510,7 +510,7 @@ export function TradeTargetPlanner() {
                     </div>
                     <div className="relative h-4 rounded-full bg-elevated overflow-hidden border border-border">
                       <div
-                        className="h-full bg-gradient-to-r from-indigo-500 via-violet-500 to-cyan-400 transition-all duration-300"
+                        className="h-full bg-[#00D9C0] transition-all duration-300"
                         style={{ width: `${detail.progress_pct}%` }}
                       />
                     </div>

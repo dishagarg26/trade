@@ -1,105 +1,254 @@
 "use client";
 
-import React, { useEffect } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
+import { useQuery } from "@tanstack/react-query";
 import {
-  LayoutDashboard,
-  ListOrdered,
+  Home,
+  ArrowLeftRight,
   BookOpen,
-  ClipboardCheck,
-  Flame,
-  CalendarDays,
-  FileText,
   BarChart3,
   Target,
   PlayCircle,
   Activity,
-  FlaskConical,
-  LineChart,
+  Settings,
+  LayoutDashboard,
+  Wallet,
+  ListOrdered,
+  FileText,
+  CalendarDays,
+  ClipboardCheck,
+  Sunrise,
+  FileBarChart2,
+  Moon,
+  Sun,
+  Crosshair,
+  Brain,
   Sparkles,
   Lightbulb,
-  Brain,
+  Flame,
   Trophy,
-  Wallet,
+  FlaskConical,
+  LineChart,
   Plug,
   Upload,
-  Tags,
-  Settings,
-  CreditCard,
   Users,
+  CreditCard,
+  Shield,
+  Tags,
   PanelLeftClose,
   PanelLeftOpen,
-  Sun,
-  Moon,
+  Search,
+  Bell,
+  Plus,
   LogOut,
   Menu,
   X,
   TrendingUp,
-  Plus,
+  ChevronRight,
+  Eye,
+  Wifi,
+  WifiOff,
+  CheckSquare,
 } from "lucide-react";
 import { useAppStore } from "@/lib/store";
 import { cn } from "@/lib/utils";
 import { apiFetch } from "@/lib/api";
 
-const NAV_GROUPS = [
+interface SubLink {
+  href: string;
+  label: string;
+  icon: React.ComponentType<{ className?: string }>;
+  matchPath?: string;
+}
+
+interface WorkspaceDef {
+  id: string;
+  label: string;
+  icon: React.ComponentType<{ className?: string }>;
+  defaultHref: string;
+  matchPrefixes: string[];
+  sections: {
+    heading?: string;
+    items: SubLink[];
+  }[];
+}
+
+const WORKSPACES: WorkspaceDef[] = [
   {
-    title: "TRADING JOURNAL",
-    dot: "bg-indigo-400 shadow-[0_0_8px_rgba(129,140,248,0.85)]",
-    activeBg: "bg-gradient-to-r from-indigo-500/20 via-violet-500/10 to-transparent text-indigo-500 dark:text-indigo-300 border-l-2 border-indigo-400",
-    iconActive: "text-indigo-500 dark:text-indigo-300",
-    items: [
-      { href: "/dashboard", label: "Dashboard", icon: LayoutDashboard },
-      { href: "/trades", label: "All Trades", icon: ListOrdered },
-      { href: "/journal", label: "Daily Journal", icon: BookOpen },
-      { href: "/routines", label: "Daily Rituals", icon: ClipboardCheck },
-      { href: "/progress", label: "Progress Tracker", icon: Flame },
-      { href: "/calendar", label: "Trading Calendar", icon: CalendarDays },
-      { href: "/notebook", label: "Notebook", icon: FileText },
-      { href: "/reports", label: "Reports & Analytics", icon: BarChart3 },
-      { href: "/strategies", label: "Strategies & Playbooks", icon: Target },
+    id: "home",
+    label: "Home",
+    icon: Home,
+    defaultHref: "/dashboard",
+    matchPrefixes: ["/dashboard"],
+    sections: [
+      {
+        heading: "Overview",
+        items: [
+          { href: "/dashboard", label: "Dashboard", icon: LayoutDashboard },
+          { href: "/accounts", label: "Trading Accounts", icon: Wallet },
+          { href: "/trades", label: "Trade Activity", icon: ListOrdered },
+          { href: "/reports", label: "Performance Overview", icon: BarChart3 },
+        ],
+      },
+      {
+        heading: "Quick Access",
+        items: [
+          { href: "/goals#targets", matchPath: "/goals", label: "Trade Targets", icon: Target },
+          { href: "/routines", label: "Daily Routines", icon: ClipboardCheck },
+          { href: "/notebook", label: "Notebook", icon: FileText },
+          { href: "/strategies", label: "Playbooks", icon: Crosshair },
+        ],
+      },
     ],
   },
   {
-    title: "SIMULATION",
-    dot: "bg-cyan-400 shadow-[0_0_8px_rgba(34,211,238,0.85)]",
-    activeBg: "bg-gradient-to-r from-cyan-500/20 via-sky-500/10 to-transparent text-cyan-600 dark:text-cyan-300 border-l-2 border-cyan-400",
-    iconActive: "text-cyan-600 dark:text-cyan-300",
-    items: [
-      { href: "/live-market", label: "Live Market", icon: Activity },
-      { href: "/replay", label: "Trade Replay", icon: PlayCircle },
-      { href: "/backtesting", label: "Backtesting Sessions", icon: FlaskConical },
-      { href: "/backtesting/analytics", label: "Backtesting Analytics", icon: LineChart },
+    id: "trading",
+    label: "Trading",
+    icon: ArrowLeftRight,
+    defaultHref: "/trades",
+    matchPrefixes: ["/trades", "/calendar"],
+    sections: [
+      {
+        heading: "Execution",
+        items: [
+          { href: "/trades", label: "All Trades", icon: ListOrdered },
+          { href: "/trades?view=day", matchPath: "/trades", label: "Day View", icon: CalendarDays },
+          { href: "/trades?view=week", matchPath: "/trades", label: "Week View", icon: CalendarDays },
+          { href: "/calendar", label: "Trading Calendar", icon: CalendarDays },
+          { href: "/trades?review=unreviewed", matchPath: "/trades", label: "Trade Review", icon: CheckSquare },
+        ],
+      },
     ],
   },
   {
-    title: "INTELLIGENCE",
-    dot: "bg-fuchsia-400 shadow-[0_0_8px_rgba(232,121,249,0.85)]",
-    activeBg: "bg-gradient-to-r from-fuchsia-500/20 via-violet-500/10 to-transparent text-fuchsia-600 dark:text-fuchsia-300 border-l-2 border-fuchsia-400",
-    iconActive: "text-fuchsia-600 dark:text-fuchsia-300",
-    items: [
-      { href: "/ai", label: "AI Trading Assistant", icon: Sparkles },
-      { href: "/insights", label: "Performance Insights", icon: Lightbulb },
-      { href: "/psychology", label: "Psychology Analysis", icon: Brain },
-      { href: "/goals", label: "Goals & Challenges", icon: Trophy },
+    id: "journal",
+    label: "Journal",
+    icon: BookOpen,
+    defaultHref: "/notebook",
+    matchPrefixes: ["/notebook", "/journal", "/routines"],
+    sections: [
+      {
+        heading: "Reflection",
+        items: [
+          { href: "/notebook", label: "Notebook", icon: FileText },
+          { href: "/journal", label: "Daily Journal", icon: BookOpen },
+          { href: "/routines?tab=start", matchPath: "/routines", label: "Start My Day", icon: Sunrise },
+          { href: "/routines?tab=report", matchPath: "/routines", label: "Daily Report Card", icon: FileBarChart2 },
+          { href: "/routines?tab=eod", matchPath: "/routines", label: "End-of-Day Review", icon: Moon },
+        ],
+      },
     ],
   },
   {
-    title: "MANAGEMENT",
-    dot: "bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.85)]",
-    activeBg: "bg-gradient-to-r from-emerald-500/20 via-teal-500/10 to-transparent text-emerald-600 dark:text-emerald-300 border-l-2 border-emerald-400",
-    iconActive: "text-emerald-600 dark:text-emerald-300",
-    items: [
-      { href: "/accounts", label: "Trading Accounts", icon: Wallet },
-      { href: "/brokers", label: "Broker Integrations", icon: Plug },
-      { href: "/import", label: "Import Trades", icon: Upload },
-      { href: "/tags", label: "Tags", icon: Tags },
-      { href: "/sharing", label: "Sharing & Mentors", icon: Users },
-      { href: "/settings", label: "Settings", icon: Settings },
-      { href: "/subscription", label: "Subscription", icon: CreditCard },
+    id: "analytics",
+    label: "Analytics",
+    icon: BarChart3,
+    defaultHref: "/reports",
+    matchPrefixes: ["/reports", "/strategies", "/psychology", "/ai", "/insights"],
+    sections: [
+      {
+        heading: "Edge & Intelligence",
+        items: [
+          { href: "/reports", label: "Performance Reports", icon: BarChart3 },
+          { href: "/strategies", label: "Strategies & Playbooks", icon: Crosshair },
+          { href: "/psychology", label: "Psychology Analysis", icon: Brain },
+          { href: "/ai", label: "AI Trading Assistant", icon: Sparkles },
+          { href: "/insights", label: "Performance Insights", icon: Lightbulb },
+        ],
+      },
+    ],
+  },
+  {
+    id: "progress",
+    label: "Progress",
+    icon: Target,
+    defaultHref: "/progress",
+    matchPrefixes: ["/progress", "/goals"],
+    sections: [
+      {
+        heading: "Development",
+        items: [
+          { href: "/goals#targets", matchPath: "/goals", label: "Trade Target Planner", icon: Target },
+          { href: "/progress", label: "Progress Tracker", icon: Flame },
+          { href: "/progress?tab=tracker", matchPath: "/progress", label: "Habit Tracker", icon: CheckSquare },
+          { href: "/goals", label: "Goals & Challenges", icon: Trophy },
+        ],
+      },
+    ],
+  },
+  {
+    id: "simulation",
+    label: "Simulation",
+    icon: PlayCircle,
+    defaultHref: "/replay",
+    matchPrefixes: ["/replay", "/backtesting"],
+    sections: [
+      {
+        heading: "Practice Lab",
+        items: [
+          { href: "/replay", label: "Trade Replay", icon: PlayCircle },
+          { href: "/backtesting", label: "Backtesting Sessions", icon: FlaskConical },
+          { href: "/backtesting/analytics", label: "Backtesting Analytics", icon: LineChart },
+        ],
+      },
+    ],
+  },
+  {
+    id: "markets",
+    label: "Markets",
+    icon: Activity,
+    defaultHref: "/live-market",
+    matchPrefixes: ["/live-market"],
+    sections: [
+      {
+        heading: "Live Feeds",
+        items: [
+          { href: "/live-market", label: "Live Market", icon: Activity },
+          { href: "/live-market?provider=mt5", matchPath: "/live-market", label: "MT5 Market Data", icon: Wifi },
+          { href: "/live-market?panel=watchlist", matchPath: "/live-market", label: "Watchlist", icon: Eye },
+          { href: "/trades?status=open", matchPath: "/trades", label: "Open Positions", icon: ListOrdered },
+        ],
+      },
+    ],
+  },
+  {
+    id: "settings",
+    label: "Settings",
+    icon: Settings,
+    defaultHref: "/settings",
+    matchPrefixes: ["/settings", "/accounts", "/brokers", "/import", "/sharing", "/subscription", "/tags"],
+    sections: [
+      {
+        heading: "Workspace",
+        items: [
+          { href: "/settings", label: "Profile", icon: Settings },
+          { href: "/accounts", label: "Trading Accounts", icon: Wallet },
+          { href: "/brokers", label: "Broker Integrations", icon: Plug },
+          { href: "/import", label: "Import Trades", icon: Upload },
+          { href: "/tags", label: "Tags", icon: Tags },
+          { href: "/sharing", label: "Mentor Sharing", icon: Users },
+          { href: "/subscription", label: "Subscription", icon: CreditCard },
+          { href: "/settings?tab=security", matchPath: "/settings", label: "Security", icon: Shield },
+        ],
+      },
     ],
   },
 ];
+
+function computeDateRange(preset: string): { from: string; to: string } {
+  if (!preset || preset === "all") return { from: "", to: "" };
+  const now = new Date();
+  const iso = (d: Date) => new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+  const to = iso(now);
+  if (preset === "today") return { from: to, to };
+  if (preset === "7d") return { from: iso(new Date(now.getTime() - 6 * 86400000)), to };
+  if (preset === "30d") return { from: iso(new Date(now.getTime() - 29 * 86400000)), to };
+  if (preset === "90d") return { from: iso(new Date(now.getTime() - 89 * 86400000)), to };
+  if (preset === "ytd") return { from: `${now.getFullYear()}-01-01`, to };
+  return { from: "", to: "" };
+}
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
@@ -109,13 +258,70 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     authChecked,
     theme,
     toggleTheme,
-    sidebarCollapsed,
-    toggleSidebar,
+    secondarySidebarOpen,
+    toggleSecondarySidebar,
     mobileNavOpen,
     setMobileNavOpen,
+    filters,
+    setFilter,
     logout,
     toast,
   } = useAppStore();
+
+  const [selectedWsOverride, setSelectedWsOverride] = useState<string | null>(null);
+  const [searchText, setSearchText] = useState("");
+  const [datePreset, setDatePreset] = useState("all");
+
+  // Fetch accounts for global top-header selector & live MT5 status for sidebar footer
+  const { data: accounts = [] } = useQuery({
+    queryKey: ["accounts"],
+    queryFn: () => apiFetch("/api/v1/accounts"),
+    enabled: Boolean(user),
+    staleTime: 60_000,
+  });
+
+  const { data: brokerConns = [] } = useQuery({
+    queryKey: ["brokers-connections-status"],
+    queryFn: () => apiFetch("/api/v1/brokers/connections"),
+    enabled: Boolean(user),
+    staleTime: 30_000,
+    refetchInterval: 60_000,
+  });
+
+  const mt5Conn = useMemo(
+    () => (Array.isArray(brokerConns) ? brokerConns.find((c: any) => c.broker_code === "mt5") : null),
+    [brokerConns]
+  );
+
+  const detectedWorkspace = useMemo(() => {
+    return (
+      WORKSPACES.find((w) =>
+        w.matchPrefixes.some((p) => pathname === p || pathname.startsWith(p + "/"))
+      ) || WORKSPACES[0]
+    );
+  }, [pathname]);
+
+  useEffect(() => {
+    setSelectedWsOverride(null);
+    setMobileNavOpen(false);
+  }, [pathname, setMobileNavOpen]);
+
+  const activeWorkspace = useMemo(
+    () => WORKSPACES.find((w) => w.id === selectedWsOverride) || detectedWorkspace,
+    [selectedWsOverride, detectedWorkspace]
+  );
+
+  const activePageTitle = useMemo(() => {
+    for (const w of WORKSPACES) {
+      for (const sec of w.sections) {
+        for (const it of sec.items) {
+          const base = it.href.split("?")[0].split("#")[0];
+          if (pathname === base) return it.label;
+        }
+      }
+    }
+    return activeWorkspace.label;
+  }, [pathname, activeWorkspace]);
 
   useEffect(() => {
     if (authChecked && !user) {
@@ -123,18 +329,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     }
   }, [authChecked, user, router]);
 
-  useEffect(() => {
-    setMobileNavOpen(false);
-  }, [pathname, setMobileNavOpen]);
-
   if (!authChecked) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-canvas">
         <div className="flex flex-col items-center gap-3">
-          <div className="h-11 w-11 rounded-2xl bg-brand-gradient flex items-center justify-center text-white glow-accent animate-pulse">
+          <div className="h-10 w-10 rounded-xl bg-[#00D9C0] text-[#06211E] flex items-center justify-center">
             <TrendingUp className="h-5 w-5" />
           </div>
-          <p className="text-xs font-medium text-gradient">Loading EdgeLedger workspace…</p>
+          <p className="text-xs font-medium text-muted">Loading EdgeLedger workspace…</p>
         </div>
       </div>
     );
@@ -153,76 +355,82 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     router.replace("/login");
   };
 
-  const activeItem = NAV_GROUPS.flatMap((g) => g.items).find(
-    (i) => pathname === i.href || (i.href !== "/backtesting" && i.href !== "/dashboard" && pathname.startsWith(i.href + "/"))
-  );
+  const handleDatePresetChange = (preset: string) => {
+    setDatePreset(preset);
+    const { from, to } = computeDateRange(preset);
+    setFilter("date_from", from);
+    setFilter("date_to", to);
+  };
 
-  const sidebarContent = (
-    <div className="flex h-full flex-col relative">
-      {/* Subtle top rainbow edge */}
-      <div className="h-[2px] w-full bg-gradient-to-r from-indigo-500 via-fuchsia-500 to-cyan-400 shrink-0" />
+  const handleSearchSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const q = searchText.trim();
+    if (q) {
+      setFilter("symbol", q.toUpperCase());
+      router.push(`/trades?symbol=${encodeURIComponent(q.toUpperCase())}`);
+    }
+  };
 
-      {/* Brand */}
-      <div className="flex h-14 items-center justify-between px-3.5 border-b border-border/80 shrink-0">
-        <Link href="/dashboard" className="flex items-center gap-2.5 min-w-0 group">
-          <div className="h-8 w-8 rounded-xl bg-gradient-to-br from-indigo-500 via-violet-500 to-cyan-400 flex items-center justify-center text-white shrink-0 shadow-[0_6px_18px_-4px_rgba(99,102,241,0.65)] group-hover:scale-105 transition-transform">
-            <TrendingUp className="h-4 w-4" />
-          </div>
-          {!sidebarCollapsed && (
-            <div className="min-w-0">
-              <div className="text-sm font-extrabold tracking-tight leading-none text-gradient">
-                EdgeLedger
-              </div>
-              <div className="text-[10px] text-muted mt-0.5 truncate">Quant Journal SaaS</div>
-            </div>
-          )}
-        </Link>
+  const mt5Connected = mt5Conn && (mt5Conn.status === "verified" || mt5Conn.bridge_active);
+  const mt5Label = !mt5Conn
+    ? "MT5 Not Linked"
+    : mt5Connected
+    ? "MT5 Verified"
+    : mt5Conn.status === "syncing"
+    ? "MT5 Syncing"
+    : "MT5 Disconnected";
+
+  const secondaryPanel = (
+    <div className="flex h-full flex-col bg-sidebar">
+      {/* Workspace Title */}
+      <div className="h-14 px-4 flex items-center justify-between border-b border-border shrink-0">
+        <div className="min-w-0">
+          <div className="text-xs font-bold tracking-tight text-foreground truncate">{activeWorkspace.label}</div>
+          <div className="text-[10px] text-muted truncate">EdgeLedger Workspace</div>
+        </div>
         <button
-          onClick={toggleSidebar}
-          aria-label="Toggle sidebar"
+          onClick={toggleSecondarySidebar}
+          aria-label="Collapse secondary sidebar"
           className="hidden lg:flex h-7 w-7 items-center justify-center rounded-lg text-muted hover:text-foreground hover:bg-elevated transition-colors"
         >
-          {sidebarCollapsed ? <PanelLeftOpen className="h-4 w-4" /> : <PanelLeftClose className="h-4 w-4" />}
+          <PanelLeftClose className="h-3.5 w-3.5" />
         </button>
         <button
           onClick={() => setMobileNavOpen(false)}
-          aria-label="Close navigation"
-          className="lg:hidden h-7 w-7 flex items-center justify-center rounded-lg text-muted"
+          aria-label="Close menu"
+          className="lg:hidden h-7 w-7 flex items-center justify-center rounded-lg text-muted hover:text-foreground"
         >
           <X className="h-4 w-4" />
         </button>
       </div>
 
-      {/* Nav links */}
-      <nav className="flex-1 overflow-y-auto px-2.5 py-3 space-y-5">
-        {NAV_GROUPS.map((group) => (
-          <div key={group.title}>
-            {!sidebarCollapsed && (
-              <div className="px-2.5 mb-1.5 flex items-center gap-2 text-[10px] font-bold tracking-wider text-muted/90 uppercase">
-                <span className={cn("h-1.5 w-1.5 rounded-full", group.dot)} />
-                {group.title}
+      {/* Sub-navigation Links */}
+      <nav className="flex-1 overflow-y-auto px-2.5 py-3 space-y-4">
+        {activeWorkspace.sections.map((sec, idx) => (
+          <div key={sec.heading || idx}>
+            {sec.heading && (
+              <div className="px-2.5 mb-1.5 text-[10px] font-semibold tracking-wider text-muted uppercase">
+                {sec.heading}
               </div>
             )}
             <div className="space-y-0.5">
-              {group.items.map((item) => {
+              {sec.items.map((item) => {
                 const Icon = item.icon;
-                const active =
-                  pathname === item.href ||
-                  (item.href !== "/backtesting" && item.href !== "/dashboard" && pathname.startsWith(item.href + "/"));
+                const cleanHref = item.href.split("?")[0].split("#")[0];
+                const active = pathname === cleanHref && !item.href.includes("?") && !item.href.includes("#");
                 return (
                   <Link
-                    key={item.href}
+                    key={item.href + item.label}
                     href={item.href}
-                    title={sidebarCollapsed ? item.label : undefined}
                     className={cn(
-                      "flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-[13px] font-medium transition-all duration-150",
+                      "flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-[12.5px] font-medium transition-colors",
                       active
-                        ? group.activeBg
-                        : "text-muted hover:text-foreground hover:bg-elevated border-l-2 border-transparent"
+                        ? "bg-[#00D9C0]/12 text-[#008F80] dark:text-[#00D9C0]"
+                        : "text-muted hover:text-foreground hover:bg-elevated"
                     )}
                   >
-                    <Icon className={cn("h-4 w-4 shrink-0 transition-colors", active && group.iconActive)} />
-                    {!sidebarCollapsed && <span className="truncate">{item.label}</span>}
+                    <Icon className={cn("h-4 w-4 shrink-0", active && "text-[#00A896] dark:text-[#00D9C0]")} />
+                    <span className="truncate">{item.label}</span>
                   </Link>
                 );
               })}
@@ -231,95 +439,221 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         ))}
       </nav>
 
-      {/* User footer */}
-      <div className="border-t border-border/80 p-3 shrink-0 bg-gradient-to-r from-indigo-500/[0.05] to-cyan-500/[0.05]">
-        <div className="flex items-center gap-2.5">
-          <div className="h-9 w-9 rounded-full p-[2px] bg-gradient-to-br from-indigo-500 via-fuchsia-500 to-cyan-400 shrink-0">
-            <div className="h-full w-full rounded-full bg-[var(--bg-surface-solid)] text-foreground font-bold text-[11px] flex items-center justify-center">
-              {(user.full_name || user.email).slice(0, 2).toUpperCase()}
+      {/* Live MT5 Status Footer */}
+      <div className="p-3 border-t border-border shrink-0 space-y-2.5">
+        <Link
+          href="/brokers"
+          className="flex items-center gap-2 rounded-lg border border-border bg-surface px-2.5 py-2 hover:border-[#00D9C0]/50 transition-colors"
+        >
+          {mt5Connected ? (
+            <Wifi className="h-3.5 w-3.5 text-[#22C55E] shrink-0" />
+          ) : (
+            <WifiOff className="h-3.5 w-3.5 text-muted shrink-0" />
+          )}
+          <div className="min-w-0 flex-1">
+            <div className="text-[11px] font-semibold text-foreground leading-none flex items-center gap-1.5">
+              <span className={cn("h-1.5 w-1.5 rounded-full shrink-0", mt5Connected ? "bg-[#22C55E]" : "bg-[#94A3B8]")} />
+              <span className="truncate">{mt5Label}</span>
+            </div>
+            <div className="text-[10px] text-muted mt-0.5 truncate">
+              {mt5Conn?.server_name || "Read-only Bridge v4.0"}
             </div>
           </div>
-          {!sidebarCollapsed && (
-            <div className="min-w-0 flex-1">
-              <p className="text-xs font-semibold text-foreground truncate">{user.full_name || "Trader"}</p>
-              <p className="text-[11px] text-muted truncate">{user.email}</p>
-            </div>
-          )}
-          {!sidebarCollapsed && (
-            <button
-              onClick={handleLogout}
-              title="Sign out"
-              className="p-1.5 rounded-lg text-muted hover:text-loss hover:bg-rose-500/10 transition-colors"
-            >
-              <LogOut className="h-4 w-4" />
-            </button>
-          )}
+        </Link>
+
+        {/* User Footer */}
+        <div className="flex items-center gap-2 px-1">
+          <div className="h-7 w-7 rounded-full bg-[#00D9C0]/15 border border-[#00D9C0]/40 text-[#008F80] dark:text-[#00D9C0] font-bold text-[10px] flex items-center justify-center shrink-0">
+            {(user.full_name || user.email).slice(0, 2).toUpperCase()}
+          </div>
+          <div className="min-w-0 flex-1">
+            <div className="text-[11px] font-semibold text-foreground truncate">{user.full_name || "Trader"}</div>
+            <div className="text-[10px] text-muted truncate">{user.email}</div>
+          </div>
+          <button
+            onClick={handleLogout}
+            title="Sign out"
+            className="p-1.5 rounded-lg text-muted hover:text-[#EF4444] hover:bg-elevated transition-colors"
+          >
+            <LogOut className="h-3.5 w-3.5" />
+          </button>
         </div>
       </div>
     </div>
   );
 
-  return (
-    <div className="min-h-screen flex bg-transparent">
-      {/* Desktop Sidebar */}
-      <aside
-        className={cn(
-          "hidden lg:block sticky top-0 h-screen border-r border-border/80 glass-surface shrink-0 transition-all duration-200",
-          sidebarCollapsed ? "w-[66px]" : "w-[248px]"
-        )}
+  const primaryRail = (
+    <div className="flex h-full w-[80px] flex-col items-center bg-sidebar-primary border-r border-border py-3 shrink-0">
+      {/* Brand Mark */}
+      <Link
+        href="/dashboard"
+        title="EdgeLedger"
+        className="h-10 w-10 rounded-[10px] bg-[#00D9C0] text-[#06211E] flex items-center justify-center mb-4 shrink-0 hover:bg-[#00BFA9] transition-colors"
       >
-        {sidebarContent}
-      </aside>
+        <TrendingUp className="h-5 w-5 stroke-[2.25]" />
+      </Link>
 
-      {/* Mobile Drawer */}
+      {/* 8 Workspace Icons */}
+      <nav className="flex-1 flex flex-col items-center gap-1 w-full px-1.5 overflow-y-auto">
+        {WORKSPACES.map((ws) => {
+          const Icon = ws.icon;
+          const isActive = activeWorkspace.id === ws.id;
+          return (
+            <button
+              key={ws.id}
+              onClick={() => {
+                setSelectedWsOverride(ws.id);
+                if (!secondarySidebarOpen) toggleSecondarySidebar();
+                if (pathname !== ws.defaultHref) router.push(ws.defaultHref);
+              }}
+              title={ws.label}
+              className={cn(
+                "relative w-full py-2 rounded-lg flex flex-col items-center justify-center gap-1 transition-colors",
+                isActive
+                  ? "bg-[#00D9C0]/12 text-[#008F80] dark:text-[#00D9C0]"
+                  : "text-muted hover:text-foreground hover:bg-elevated"
+              )}
+            >
+              {isActive && (
+                <span className="absolute left-0 top-2 bottom-2 w-[3px] rounded-r bg-[#00D9C0]" />
+              )}
+              <Icon className="h-[18px] w-[18px]" />
+              <span className="text-[10px] font-medium leading-none">{ws.label}</span>
+            </button>
+          );
+        })}
+      </nav>
+    </div>
+  );
+
+  return (
+    <div className="min-h-screen flex bg-canvas text-foreground">
+      {/* Desktop Dual Sidebar */}
+      <div className="hidden lg:flex sticky top-0 h-screen shrink-0">
+        {primaryRail}
+        {secondarySidebarOpen && (
+          <aside className="w-[228px] h-full border-r border-border shrink-0">
+            {secondaryPanel}
+          </aside>
+        )}
+      </div>
+
+      {/* Mobile / Tablet Drawer */}
       {mobileNavOpen && (
         <div className="fixed inset-0 z-50 lg:hidden flex">
-          <div className="w-[262px] bg-[var(--bg-surface-solid)] border-r border-border h-full shadow-2xl">
-            {sidebarContent}
+          <div className="flex h-full shadow-2xl">
+            {primaryRail}
+            <div className="w-[228px] h-full border-r border-border bg-sidebar">
+              {secondaryPanel}
+            </div>
           </div>
-          <div className="flex-1 bg-slate-950/60 backdrop-blur-sm" onClick={() => setMobileNavOpen(false)} />
+          <div className="flex-1 bg-[#05080F]/70 backdrop-blur-sm" onClick={() => setMobileNavOpen(false)} />
         </div>
       )}
 
       {/* Main Column */}
       <div className="flex-1 flex flex-col min-w-0">
-        <header className="sticky top-0 z-30 h-14 border-b border-border/80 glass-surface px-4 lg:px-6 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-3 min-w-0">
+        {/* Global Top Header */}
+        <header className="sticky top-0 z-30 h-14 border-b border-border bg-sidebar px-3 lg:px-5 flex items-center justify-between gap-2">
+          {/* Left: Menu + Toggle + Breadcrumb */}
+          <div className="flex items-center gap-2 min-w-0">
             <button
               onClick={() => setMobileNavOpen(true)}
               aria-label="Open menu"
-              className="lg:hidden p-1.5 rounded-lg text-muted hover:text-foreground hover:bg-elevated"
+              className="lg:hidden h-8 w-8 flex items-center justify-center rounded-lg border border-border bg-surface text-muted hover:text-foreground shrink-0"
             >
-              <Menu className="h-5 w-5" />
+              <Menu className="h-4 w-4" />
             </button>
-            <div className="flex items-center gap-2 text-xs text-muted truncate">
-              <span className="font-bold text-foreground tracking-tight">
-                {activeItem?.label || "EdgeLedger"}
-              </span>
-              <span className="hidden sm:inline-flex items-center rounded-full border border-indigo-400/25 bg-indigo-500/10 px-2 py-0.5 text-[10px] font-mono text-indigo-600 dark:text-indigo-300">
-                {user.preferences?.base_currency || "USD"} · {user.preferences?.timezone || "UTC"}
-              </span>
+            {!secondarySidebarOpen && (
+              <button
+                onClick={toggleSecondarySidebar}
+                aria-label="Expand secondary sidebar"
+                className="hidden lg:flex h-8 w-8 items-center justify-center rounded-lg border border-border bg-surface text-muted hover:text-foreground shrink-0"
+              >
+                <PanelLeftOpen className="h-4 w-4" />
+              </button>
+            )}
+            <div className="flex items-center gap-1.5 text-xs min-w-0">
+              <span className="hidden sm:inline text-muted">{activeWorkspace.label}</span>
+              <ChevronRight className="hidden sm:inline h-3.5 w-3.5 text-muted shrink-0" />
+              <h1 className="font-semibold text-sm text-foreground truncate">{activePageTitle}</h1>
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          {/* Right: Account, Date Range, Search, Add Trade, Notifications, Theme, Profile */}
+          <div className="flex items-center gap-2 shrink-0">
+            <select
+              aria-label="Global account filter"
+              value={filters.account_id}
+              onChange={(e) => setFilter("account_id", e.target.value)}
+              className="hidden xl:block h-8 rounded-lg border border-border bg-[var(--bg-input)] px-2.5 text-xs text-foreground max-w-[165px]"
+            >
+              <option value="">All Accounts</option>
+              {accounts.map((a: any) => (
+                <option key={a.id} value={a.id}>{a.name} ({a.currency})</option>
+              ))}
+            </select>
+
+            <select
+              aria-label="Global date range"
+              value={datePreset}
+              onChange={(e) => handleDatePresetChange(e.target.value)}
+              className="hidden md:block h-8 rounded-lg border border-border bg-[var(--bg-input)] px-2 text-xs text-foreground"
+            >
+              <option value="all">All Dates</option>
+              <option value="today">Today</option>
+              <option value="7d">Last 7D</option>
+              <option value="30d">Last 30D</option>
+              <option value="90d">Last 90D</option>
+              <option value="ytd">YTD</option>
+            </select>
+
+            <form onSubmit={handleSearchSubmit} className="hidden xl:flex relative items-center">
+              <Search className="h-3.5 w-3.5 text-muted absolute left-2.5 pointer-events-none" />
+              <input
+                type="text"
+                value={searchText}
+                onChange={(e) => setSearchText(e.target.value)}
+                placeholder="Search symbol…"
+                className="h-8 w-[145px] rounded-lg border border-border bg-[var(--bg-input)] pl-8 pr-2.5 text-xs text-foreground placeholder:text-muted focus:outline-none focus:border-[#00D9C0]"
+              />
+            </form>
+
             <Link
               href="/trades"
-              className="hidden sm:inline-flex h-8 items-center gap-1.5 rounded-xl bg-gradient-to-r from-indigo-500 via-violet-500 to-cyan-500 px-3.5 text-xs font-semibold text-white shadow-[0_6px_18px_-6px_rgba(99,102,241,0.65)] hover:brightness-110 active:scale-[0.98] transition-all"
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[#00D9C0] hover:bg-[#00BFA9] px-3 text-xs font-semibold text-[#06211E] whitespace-nowrap transition-colors"
             >
-              <Plus className="h-3.5 w-3.5" /> Log Trade
+              <Plus className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Add Trade</span>
             </Link>
+
+            <Link
+              href="/routines"
+              title="Daily Routines"
+              className="hidden sm:flex h-8 w-8 items-center justify-center rounded-lg border border-border bg-surface text-muted hover:text-foreground hover:border-border-strong transition-colors"
+            >
+              <Bell className="h-3.5 w-3.5" />
+            </Link>
+
             <button
               onClick={toggleTheme}
               aria-label="Toggle theme"
-              className="h-8 w-8 rounded-xl border border-border bg-elevated flex items-center justify-center text-amber-500 dark:text-amber-300 hover:border-indigo-400/50 transition-all"
+              className="h-8 w-8 rounded-lg border border-border bg-surface flex items-center justify-center text-muted hover:text-[#F59E0B] hover:border-border-strong transition-colors"
             >
-              {theme === "dark" ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4 text-indigo-500" />}
+              {theme === "dark" ? <Sun className="h-4 w-4 text-[#F59E0B]" /> : <Moon className="h-4 w-4 text-slate-700" />}
             </button>
+
+            <Link
+              href="/settings"
+              title={user.email}
+              className="hidden sm:flex h-8 w-8 rounded-lg border border-[#00D9C0]/40 bg-[#00D9C0]/15 text-[#008F80] dark:text-[#00D9C0] font-bold text-[11px] items-center justify-center shrink-0"
+            >
+              {(user.full_name || user.email).slice(0, 2).toUpperCase()}
+            </Link>
           </div>
         </header>
 
-        <main className="flex-1 p-4 lg:p-6 max-w-[1600px] w-full mx-auto">{children}</main>
+        <main className="flex-1 p-4 lg:p-5 max-w-[1680px] w-full mx-auto min-w-0">{children}</main>
       </div>
     </div>
   );
