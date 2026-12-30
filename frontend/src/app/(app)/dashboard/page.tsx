@@ -260,21 +260,20 @@ export default function DashboardPage() {
         return (
           <div key={w.id} className="col-span-full grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3">
             {kpis.map((k) => (
-              <Card key={k.label} className="relative overflow-hidden p-3.5 hover:-translate-y-0.5 transition-all">
-                <div className={cn("absolute top-0 left-0 right-0 h-[3px] bg-gradient-to-r opacity-90", k.stripe)} />
-                <div className="text-[11px] font-medium text-muted flex items-center justify-between pt-0.5">
-                  <span>{k.label}</span>
-                  {k.icon && (
-                    <span className={cn("h-5 w-5 rounded-md flex items-center justify-center", k.chip)}>
-                      <k.icon className="h-3.5 w-3.5" />
-                    </span>
-                  )}
-                </div>
-                <div className={cn("mt-1.5 text-base font-bold font-mono tabular-nums truncate", k.tone || "text-foreground")}>
-                  {k.value}
-                </div>
-                <div className="mt-1 text-[10px] text-muted truncate">{k.sub}</div>
-              </Card>
+                <Card key={k.label} className="p-3.5 hover:border-border-strong transition-colors">
+                  <div className="text-[11px] font-medium text-muted flex items-center justify-between">
+                    <span>{k.label}</span>
+                    {k.icon && (
+                      <span className={cn("h-5 w-5 rounded-md flex items-center justify-center", k.chip)}>
+                        <k.icon className="h-3.5 w-3.5" />
+                      </span>
+                    )}
+                  </div>
+                  <div className={cn("mt-1.5 text-base font-bold font-mono tabular-nums truncate", k.tone || "text-foreground")}>
+                    {k.value}
+                  </div>
+                  <div className="mt-1 text-[10px] text-muted truncate">{k.sub}</div>
+                </Card>
             ))}
           </div>
         );
@@ -292,21 +291,15 @@ export default function DashboardPage() {
                 <AreaChart data={m.equity_curve}>
                   <defs>
                     <linearGradient id="eqGrad" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor="#6366F1" stopOpacity={0.42} />
-                      <stop offset="50%" stopColor="#06B6D4" stopOpacity={0.18} />
-                      <stop offset="95%" stopColor="#06B6D4" stopOpacity={0.01} />
-                    </linearGradient>
-                    <linearGradient id="eqStroke" x1="0" y1="0" x2="1" y2="0">
-                      <stop offset="0%" stopColor="#6366F1" />
-                      <stop offset="55%" stopColor="#A855F7" />
-                      <stop offset="100%" stopColor="#06B6D4" />
+                      <stop offset="5%" stopColor="#00D9C0" stopOpacity={0.28} />
+                      <stop offset="95%" stopColor="#00D9C0" stopOpacity={0.01} />
                     </linearGradient>
                   </defs>
-                  <CartesianGrid strokeDasharray="3 3" stroke="rgba(129,140,248,0.14)" />
-                  <XAxis dataKey="date" tick={{ fontSize: 11, fill: "#8E9FBF" }} />
-                  <YAxis tick={{ fontSize: 11, fill: "#8E9FBF" }} width={64} />
+                  <CartesianGrid strokeDasharray="3 3" stroke="#293548" strokeOpacity={0.5} />
+                  <XAxis dataKey="date" tick={{ fontSize: 11, fill: "#94A3B8" }} />
+                  <YAxis tick={{ fontSize: 11, fill: "#94A3B8" }} width={64} />
                   <Tooltip contentStyle={tooltipStyle} formatter={(v: any) => formatCurrency(Number(v), currency)} />
-                  <Area type="monotone" dataKey="equity" stroke="url(#eqStroke)" strokeWidth={2.5} fill="url(#eqGrad)" />
+                  <Area type="monotone" dataKey="equity" stroke="#00D9C0" strokeWidth={2} fill="url(#eqGrad)" />
                 </AreaChart>
               </ResponsiveContainer>
             </CardContent>
@@ -325,17 +318,11 @@ export default function DashboardPage() {
             <CardContent className="h-[260px]">
               <ResponsiveContainer width="100%" height="100%">
                 <LineChart data={m.equity_curve}>
-                  <defs>
-                    <linearGradient id="cumPnlStroke" x1="0" y1="0" x2="1" y2="0">
-                      <stop offset="0%" stopColor="#10B981" />
-                      <stop offset="100%" stopColor="#06B6D4" />
-                    </linearGradient>
-                  </defs>
-                  <CartesianGrid strokeDasharray="3 3" stroke="rgba(129,140,248,0.14)" />
-                  <XAxis dataKey="date" tick={{ fontSize: 10, fill: "#8E9FBF" }} />
-                  <YAxis tick={{ fontSize: 10, fill: "#8E9FBF" }} width={56} />
+                  <CartesianGrid strokeDasharray="3 3" stroke="#293548" strokeOpacity={0.5} />
+                  <XAxis dataKey="date" tick={{ fontSize: 10, fill: "#94A3B8" }} />
+                  <YAxis tick={{ fontSize: 10, fill: "#94A3B8" }} width={56} />
                   <Tooltip contentStyle={tooltipStyle} formatter={(v: any) => formatCurrency(Number(v), currency, true)} />
-                  <Line type="monotone" dataKey="cumulative_pnl" stroke="url(#cumPnlStroke)" strokeWidth={2.5} dot={false} />
+                  <Line type="monotone" dataKey="cumulative_pnl" stroke="#00D9C0" strokeWidth={2} dot={false} />
                 </LineChart>
               </ResponsiveContainer>
             </CardContent>
@@ -352,13 +339,13 @@ export default function DashboardPage() {
             <CardContent className="h-[240px]">
               <ResponsiveContainer width="100%" height="100%">
                 <BarChart data={m.daily_pnl}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="rgba(100,116,139,0.18)" />
-                  <XAxis dataKey="date" tick={{ fontSize: 10, fill: "#8494AB" }} />
-                  <YAxis tick={{ fontSize: 10, fill: "#8494AB" }} width={56} />
+                  <CartesianGrid strokeDasharray="3 3" stroke="#293548" strokeOpacity={0.5} />
+                  <XAxis dataKey="date" tick={{ fontSize: 10, fill: "#94A3B8" }} />
+                  <YAxis tick={{ fontSize: 10, fill: "#94A3B8" }} width={56} />
                   <Tooltip contentStyle={tooltipStyle} formatter={(v: any) => formatCurrency(Number(v), currency, true)} />
-                  <Bar dataKey="net_pnl" radius={[4, 4, 0, 0]}>
+                  <Bar dataKey="net_pnl" radius={[3, 3, 0, 0]}>
                     {m.daily_pnl.map((d: any, i: number) => (
-                      <Cell key={i} fill={d.net_pnl >= 0 ? "#10B981" : "#EF4444"} />
+                      <Cell key={i} fill={d.net_pnl >= 0 ? "#22C55E" : "#EF4444"} />
                     ))}
                   </Bar>
                 </BarChart>
@@ -638,14 +625,12 @@ export default function DashboardPage() {
 
   return (
     <div className="space-y-5">
-      {/* Colorful Gradient Hero Header */}
-      <div className="relative overflow-hidden rounded-2xl border border-indigo-400/25 bg-gradient-to-r from-indigo-500/12 via-violet-500/10 to-cyan-500/12 p-4 sm:p-5 glass-surface">
-        <div className="absolute -right-12 -top-12 h-40 w-40 rounded-full bg-cyan-400/15 blur-3xl pointer-events-none" />
-        <div className="absolute -left-12 -bottom-12 h-40 w-40 rounded-full bg-fuchsia-500/15 blur-3xl pointer-events-none" />
-        <div className="relative flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+      {/* Clean Institutional Header (all original actions preserved) */}
+      <div className="rounded-[10px] border border-border bg-surface p-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
-            <h1 className="text-xl sm:text-2xl font-extrabold tracking-tight">
-              <span className="text-gradient">Performance Dashboard</span>
+            <h1 className="text-lg font-bold tracking-tight text-foreground">
+              Performance Dashboard
             </h1>
             <p className="text-xs text-muted mt-0.5">Real-time analytics calculated directly from your persisted execution records.</p>
           </div>
@@ -657,7 +642,7 @@ export default function DashboardPage() {
               <SlidersHorizontal className="h-3.5 w-3.5" /> Customize Widgets
             </Button>
             <Button variant="secondary" size="sm" onClick={() => loadDemoMut.mutate()} disabled={loadDemoMut.isPending}>
-              <Sparkles className="h-3.5 w-3.5 text-fuchsia-400" /> Load Demo Data
+              <Sparkles className="h-3.5 w-3.5 text-[#00D9C0]" /> Load Demo Data
             </Button>
           </div>
         </div>
@@ -729,7 +714,7 @@ export default function DashboardPage() {
             description="Log your first trade manually, import a CSV broker statement, or load our clearly labeled synthetic demo dataset to explore all analytics."
             action={
               <div className="flex items-center gap-2 justify-center flex-wrap">
-                <Link href="/trades" className="inline-flex h-9 items-center rounded-lg bg-accent px-4 text-xs font-medium text-white hover:bg-accent-hover">
+                <Link href="/trades" className="inline-flex h-9 items-center rounded-lg bg-[#00D9C0] px-4 text-xs font-semibold text-[#06211E] hover:bg-[#00BFA9]">
                   Log a Trade
                 </Link>
                 <Link href="/import" className="inline-flex h-9 items-center rounded-lg border border-border px-4 text-xs font-medium hover:bg-elevated">

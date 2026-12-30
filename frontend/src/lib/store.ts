@@ -50,6 +50,7 @@ interface AppState {
   authChecked: boolean;
   theme: "dark" | "light";
   sidebarCollapsed: boolean;
+  secondarySidebarOpen: boolean;
   mobileNavOpen: boolean;
   filters: GlobalFilters;
   toasts: ToastItem[];
@@ -59,6 +60,7 @@ interface AppState {
   toggleTheme: () => void;
   setTheme: (t: "dark" | "light") => void;
   toggleSidebar: () => void;
+  toggleSecondarySidebar: () => void;
   setMobileNavOpen: (v: boolean) => void;
   setFilter: <K extends keyof GlobalFilters>(key: K, value: GlobalFilters[K]) => void;
   resetFilters: () => void;
@@ -87,6 +89,8 @@ export const useAppStore = create<AppState>((set) => ({
       ? "light"
       : "dark",
   sidebarCollapsed: false,
+  secondarySidebarOpen:
+    typeof window !== "undefined" ? localStorage.getItem("edgeledger_sec_sidebar") !== "closed" : true,
   mobileNavOpen: false,
   filters: { ...DEFAULT_FILTERS },
   toasts: [],
@@ -121,6 +125,14 @@ export const useAppStore = create<AppState>((set) => ({
     set({ theme: next });
   },
   toggleSidebar: () => set((s) => ({ sidebarCollapsed: !s.sidebarCollapsed })),
+  toggleSecondarySidebar: () =>
+    set((s) => {
+      const next = !s.secondarySidebarOpen;
+      if (typeof window !== "undefined") {
+        localStorage.setItem("edgeledger_sec_sidebar", next ? "open" : "closed");
+      }
+      return { secondarySidebarOpen: next };
+    }),
   setMobileNavOpen: (v) => set({ mobileNavOpen: v }),
   setFilter: (key, value) => set((s) => ({ filters: { ...s.filters, [key]: value } })),
   resetFilters: () => set({ filters: { ...DEFAULT_FILTERS } }),
