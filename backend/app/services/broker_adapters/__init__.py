@@ -679,18 +679,196 @@ class AngelOneAdapter(GenericKeyAdapter):
 
 
 class MetaTraderAdapter(GenericKeyAdapter):
-    """Real-time MT4/MT5 adapter supporting:
-    1. MetaApi Cloud REST API (when `metaapi_token` + `metaapi_account_id` are supplied).
-    2. EdgeLedger Real-Time Bridge (`POST /api/v1/brokers/ingest` via Python MT5 Agent or MQL EA).
-    3. Direct MT4/MT5 HTML Detailed Statement upload.
+    """Direct MT4/MT5 adapter using ONLY Broker Server + Account Login + Investor Password.
+
+    Connection priority (zero fake syncs):
+    1. Local Windows MetaTrader5 Python terminal (`mt5.initialize(login, password, server)`)
+       when running on Windows with the `MetaTrader5` package installed.
+    2. MetaApi Cloud automatic provisioning & sync (when server `METAAPI_TOKEN` env var or
+       per-connection `metaapi_token` is configured) — logs into the user's real MT4/MT5
+       account in the cloud using ONLY `server + login + investor_password`.
+    3. Honest actionable status if neither local Windows MT5 nor `METAAPI_TOKEN` is available
+       (directing the user to set `METAAPI_TOKEN` for cloud login, run the free Python Agent,
+       attach the MQL EA, or upload an HTML Statement).
     """
 
+    def _effective_metaapi_token(self, credentials: dict[str, Any]) -> str:
+        from app.core.config import get_settings
+
+        return (
+            str(credentials.get("metaapi_token") or "").strip()
+            or (get_settings().METAAPI_TOKEN or "").strip()
+        )
+
+    def _effective_region(self, credentials: dict[str, Any]) -> str:
+        from app.core.config import get_settings
+
+        return (
+            str(credentials.get("metaapi_region") or "").strip()
+            or (get_settings().METAAPI_DEFAULT_REGION or "new-york").strip()
+        )
+
+    def _provision_url(self) -> str:
+        return validate_broker_base_url(self.spec.code, "https://mt-provisioning-api-v1.agiliumtrade.ai")
+
+    def _try_local_mt5(self, credentials: dict[str, Any], action: str, since_iso: Optional[str] = None):
+        """Directly log into MT5 via official Windows `MetaTrader5` package when available."""
+        if self.spec.code != "mt5":
+            return None
+        try:
+            import MetaTrader5 as mt5  # type: ignore
+        except ImportError:
+            return None
+        login_raw = str(credentials.get("login", "")).strip()
+        password = str(credentials.get("investor_password", "")).strip()
+        server = str(credentials.get("server", "")).strip()
+        if not (login_raw.isdigit() and password and server):
+            return None
+        try:
+            if not mt5.initialize(login=int(login_raw), password=password, server=server):
+                err = mt5.last_error()
+                return {
+                    "ok": False,
+                    "status": "error",
+                    "sync_mode": "local_mt5",
+                    "trades": [],
+                    "message": _redact(f"MT5 direct login failed: {err}. Verify Server, Login ID, and Investor Password.", [password]),
+                }
+            info = mt5.account_info()
+            if action == "test":
+                return {
+                    "ok": True,
+                    "status": "verified",
+                    "message": f"Connected directly to MT5 account #{info.login} on {info.server} (balance: {info.balance} {info.currency}).",
+                }
+            from datetime import timedelta
+
+            start_dt = (
+                datetime.fromisoformat(since_iso.replace("Z", "+00:00"))
+                if since_iso
+                else datetime.now(timezone.utc) - timedelta(days=90)
+            )
+            end_dt = datetime.now(timezone.utc) + timedelta(minutes=5)
+            deals = mt5.history_deals_get(start_dt, end_dt) or []
+            by_pos: dict[int, list[Any]] = {}
+            for d in deals:
+                by_pos.setdefault(d.position_id, []).append(d)
+            trades = []
+            for pos_id, legs in by_pos.items():
+                if not pos_id:
+                    continue
+                legs.sort(key=lambda x: x.time_msc)
+                ins = [l for l in legs if l.entry == 0]
+                outs = [l for l in legs if l.entry in (1, 2)]
+                if not ins:
+                    continue
+                entry = ins[0]
+                direction = "long" if entry.type == 0 else "short"
+                comm = sum(abs(float(l.commission)) for l in legs)
+                swap = sum(float(l.swap) for l in legs)
+                fee = sum(abs(float(l.fee)) for l in legs if hasattr(l, "fee"))
+                if outs:
+                    ex = outs[-1]
+                    gross = sum(float(l.profit) for l in outs)
+                    trades.append({
+                        "external_id": f"mt5-pos-{pos_id}",
+                        "symbol": str(entry.symbol),
+                        "asset_class": "forex",
+                        "direction": direction,
+                        "status": "closed",
+                        "entry_time": datetime.fromtimestamp(entry.time, tz=timezone.utc).isoformat(),
+                        "exit_time": datetime.fromtimestamp(ex.time, tz=timezone.utc).isoformat(),
+                        "entry_price": str(entry.price),
+                        "exit_price": str(ex.price),
+                        "quantity": str(entry.volume),
+                        "commissions": str(round(comm, 4)),
+                        "fees": str(round(fee, 4)),
+                        "swap_charges": str(round(swap, 4)),
+                        "gross_pnl": str(round(gross, 4)),
+                        "net_pnl": str(round(gross - comm - fee + swap, 4)),
+                        "exchange": "MT5",
+                    })
+                else:
+                    trades.append({
+                        "external_id": f"mt5-open-{pos_id}",
+                        "symbol": str(entry.symbol),
+                        "asset_class": "forex",
+                        "direction": direction,
+                        "status": "open",
+                        "entry_time": datetime.fromtimestamp(entry.time, tz=timezone.utc).isoformat(),
+                        "entry_price": str(entry.price),
+                        "quantity": str(entry.volume),
+                        "commissions": str(round(comm, 4)),
+                        "exchange": "MT5",
+                    })
+            return {
+                "ok": True,
+                "trades": trades,
+                "sync_mode": "local_mt5_direct",
+                "message": f"Synced {len(trades)} trades directly from MT5 #{info.login}.",
+            }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "status": "error",
+                "sync_mode": "local_mt5",
+                "trades": [],
+                "message": _redact(f"Direct MT5 error: {exc}", [password]),
+            }
+        finally:
+            try:
+                mt5.shutdown()
+            except Exception:
+                pass
+
+    def provision_cloud_account(self, credentials: dict[str, Any]) -> tuple[Optional[str], str, str]:
+        """Auto-provision a MetaApi Cloud MT4/MT5 account from raw login + password + server."""
+        token = self._effective_metaapi_token(credentials)
+        existing_id = str(credentials.get("metaapi_account_id") or "").strip()
+        if existing_id:
+            return existing_id, self._effective_region(credentials), ""
+        if not token:
+            return None, self._effective_region(credentials), ""
+        login = str(credentials.get("login") or "").strip()
+        password = str(credentials.get("investor_password") or "").strip()
+        server = str(credentials.get("server") or "").strip()
+        if not (login and password and server):
+            return None, self._effective_region(credentials), "Server, Login ID, and Investor Password are required for cloud MT connection."
+        try:
+            prov_base = self._provision_url()
+            body = {
+                "name": f"EdgeLedger {self.spec.code.upper()} {login}",
+                "type": "cloud-g2",
+                "login": login,
+                "password": password,
+                "server": server,
+                "platform": self.spec.code,
+                "magic": 0,
+                "reliability": "regular",
+            }
+            with httpx.Client(timeout=25.0) as client:
+                r = client.post(
+                    f"{prov_base}/users/current/accounts",
+                    headers={"auth-token": token, "Content-Type": "application/json"},
+                    json=body,
+                )
+            if r.status_code in (200, 201, 202):
+                data = r.json()
+                acc_id = str(data.get("id") or "")
+                region = str(data.get("region") or self._effective_region(credentials))
+                return acc_id, region, ""
+            return None, self._effective_region(credentials), _redact(f"MetaApi provisioning failed (HTTP {r.status_code}): {r.text[:180]}", [token, password])
+        except Exception as exc:
+            return None, self._effective_region(credentials), _redact(f"MetaApi provisioning error: {exc}", [token, password])
+
     def validate_credentials(self, credentials: dict[str, Any]) -> tuple[bool, str]:
-        if str(credentials.get("metaapi_token", "")).strip() and str(credentials.get("metaapi_account_id", "")).strip():
+        if str(credentials.get("metaapi_account_id", "")).strip() and self._effective_metaapi_token(credentials):
             return True, "MetaApi Cloud bridge credentials validated."
         if str(credentials.get("login", "")).strip() and str(credentials.get("server", "")).strip():
-            return True, "Account metadata saved. Use the Real-Time Bridge Agent, MQL EA, MetaApi Cloud, or Statement Upload to sync deals."
-        return False, "Enter either MetaApi Cloud Token + Account ID OR your MT Server + Login for Bridge/Statement sync."
+            if str(credentials.get("investor_password", "")).strip():
+                return True, f"{self.spec.name} credentials saved (Server + Login ID + Investor Password)."
+            return True, "Account metadata saved. Add Investor Password or use Bridge / Statement Upload."
+        return False, "Enter your Broker Server, Account Login ID, and Investor (Read-Only) Password."
 
     def _region_client_url(self, region: str) -> str:
         region_map = {
@@ -702,17 +880,29 @@ class MetaTraderAdapter(GenericKeyAdapter):
         return validate_broker_base_url(self.spec.code, raw)
 
     def test_connection(self, credentials: dict[str, Any]) -> dict[str, Any]:
-        token = str(credentials.get("metaapi_token", "")).strip()
+        # 1. Try direct local Windows MT5 terminal first when running locally on Windows
+        local_res = self._try_local_mt5(credentials, action="test")
+        if local_res is not None:
+            return local_res
+
+        # 2. Try MetaApi Cloud (server METAAPI_TOKEN auto-provisions using login + password + server!)
+        token = self._effective_metaapi_token(credentials)
         acc_id = str(credentials.get("metaapi_account_id", "")).strip()
-        region = str(credentials.get("metaapi_region", "new-york")).strip()
+        region = self._effective_region(credentials)
+        if token and not acc_id:
+            new_id, region, err = self.provision_cloud_account(credentials)
+            if err:
+                return {"ok": False, "status": "error", "message": err}
+            acc_id = new_id or ""
+
         if not token or not acc_id:
             return {
                 "ok": False,
                 "status": "configured",
                 "message": (
-                    f"{self.spec.name} does not expose a native cloud REST API for raw investor passwords. "
-                    "Click 'Bridge & Setup' to download the free real-time MT5 Python Agent / MQL EA, "
-                    "upload your HTML Statement, or add optional MetaApi Cloud credentials."
+                    f"Direct cloud {self.spec.name} login (using Server + Login + Password on Vercel Linux) requires "
+                    "adding METAAPI_TOKEN to Vercel Environment Variables (free tier available at metaapi.cloud), "
+                    "OR clicking 'Bridge & Setup' to run the free Windows MT5 Agent / MQL EA."
                 ),
             }
         try:
@@ -728,7 +918,17 @@ class MetaTraderAdapter(GenericKeyAdapter):
                 return {
                     "ok": True,
                     "status": "verified",
-                    "message": f"{self.spec.name} live connection verified via MetaApi Cloud (balance: {bal} {info.get('currency', '')}).",
+                    "provisioned_account_id": acc_id,
+                    "provisioned_region": region,
+                    "message": f"{self.spec.name} live connection verified directly (balance: {bal} {info.get('currency', '')}).",
+                }
+            if r.status_code in (404, 503, 504):
+                return {
+                    "ok": False,
+                    "status": "configured",
+                    "provisioned_account_id": acc_id,
+                    "provisioned_region": region,
+                    "message": f"{self.spec.name} cloud terminal is provisioning (HTTP {r.status_code}). Retry Test/Sync in 30–60 seconds.",
                 }
             return {"ok": False, "status": "error", "message": f"MetaApi Cloud rejected credentials (HTTP {r.status_code})."}
         except Exception as exc:
@@ -740,18 +940,30 @@ class MetaTraderAdapter(GenericKeyAdapter):
         since_iso: Optional[str] = None,
         symbol: Optional[str] = None,
     ) -> dict[str, Any]:
-        token = str(credentials.get("metaapi_token", "")).strip()
+        # 1. Try direct local Windows MT5 terminal first
+        local_res = self._try_local_mt5(credentials, action="sync", since_iso=since_iso)
+        if local_res is not None:
+            return local_res
+
+        # 2. Cloud MetaApi sync (auto-provisions from Server + Login + Password if METAAPI_TOKEN is set)
+        token = self._effective_metaapi_token(credentials)
         acc_id = str(credentials.get("metaapi_account_id", "")).strip()
-        region = str(credentials.get("metaapi_region", "new-york")).strip()
+        region = self._effective_region(credentials)
+        if token and not acc_id:
+            new_id, region, err = self.provision_cloud_account(credentials)
+            if err:
+                return {"ok": False, "trades": [], "sync_mode": "live_error", "message": err}
+            acc_id = new_id or ""
+
         if not token or not acc_id:
             return {
                 "ok": False,
                 "trades": [],
                 "sync_mode": "bridge_required",
                 "message": (
-                    f"Use 'Bridge & Setup' on your {self.spec.name} connection to run the free real-time "
-                    "MT5 Python Agent / MQL EA (pushes directly to /api/v1/brokers/ingest), upload your "
-                    "MT4/MT5 HTML Statement, or configure optional MetaApi Cloud credentials."
+                    f"To connect {self.spec.name} directly in the cloud with Server + Login + Password, set "
+                    "METAAPI_TOKEN in Vercel Environment Variables. Or click 'Bridge & Setup' to use the free "
+                    "Windows MT5 Python Agent, MQL EA, or HTML Statement Upload."
                 ),
             }
         try:
@@ -824,7 +1036,14 @@ class MetaTraderAdapter(GenericKeyAdapter):
                         "commissions": str(round(comm, 4)),
                         "exchange": self.spec.code.upper(),
                     })
-            return {"ok": True, "trades": trades, "sync_mode": "metaapi_cloud", "message": f"Synced {len(trades)} {self.spec.name} trades via MetaApi Cloud."}
+            return {
+                "ok": True,
+                "trades": trades,
+                "sync_mode": "metaapi_cloud",
+                "provisioned_account_id": acc_id,
+                "provisioned_region": region,
+                "message": f"Synced {len(trades)} {self.spec.name} trades directly via MetaApi Cloud.",
+            }
         except Exception as exc:
             return {"ok": False, "trades": [], "sync_mode": "live_error", "message": _redact(f"MetaApi sync failed: {exc}", [token])}
 
@@ -832,29 +1051,25 @@ class MetaTraderAdapter(GenericKeyAdapter):
 BROKER_REGISTRY: dict[str, BaseBrokerAdapter] = {
     "mt4": MetaTraderAdapter(BrokerSpec(
         code="mt4", name="MetaTrader 4", asset_classes=["forex", "cfd", "futures"],
-        auth_type="bridge", read_only_scope="Read-Only MQL4 EA Bridge, MetaApi Cloud, or HTML Statement",
+        auth_type="bridge", read_only_scope="Investor (Read-Only) Password — Direct Cloud (MetaApi) or MQL4 EA Bridge",
         required_fields=[
-            {"key": "server", "label": "Broker Server", "type": "text"},
-            {"key": "login", "label": "Account Login", "type": "text"},
-            {"key": "metaapi_token", "label": "MetaApi Cloud Token (optional — for direct cloud sync)", "type": "password"},
-            {"key": "metaapi_account_id", "label": "MetaApi Account ID (optional)", "type": "text"},
-            {"key": "metaapi_region", "label": "MetaApi Region (new-york / london / singapore)", "type": "text"},
+            {"key": "server", "label": "Broker Server (e.g. ICMarkets-Live)", "type": "text"},
+            {"key": "login", "label": "Account Login ID", "type": "text"},
+            {"key": "investor_password", "label": "Investor Password (Read-Only)", "type": "password"},
         ],
         supports_live_api_sync=True, supports_csv_import=True, supports_pagination=False,
-        docs_note="Real-time MT4 sync works via our free MQL4 EA Bridge, optional MetaApi Cloud credentials, or 1-click HTML Detailed Statement upload.",
+        docs_note="Enter Server + Login ID + Investor Password. Direct cloud login uses server METAAPI_TOKEN (no user token needed), or use the free MQL4 EA / Statement Upload.",
     )),
     "mt5": MetaTraderAdapter(BrokerSpec(
         code="mt5", name="MetaTrader 5", asset_classes=["forex", "cfd", "futures", "stocks"],
-        auth_type="bridge", read_only_scope="Read-Only Python MT5 Agent, MQL5 EA, MetaApi Cloud, or HTML Statement",
+        auth_type="bridge", read_only_scope="Investor (Read-Only) Password — Direct Cloud (MetaApi), Local MT5, or Python Agent",
         required_fields=[
-            {"key": "server", "label": "Broker Server", "type": "text"},
-            {"key": "login", "label": "Account Login", "type": "text"},
-            {"key": "metaapi_token", "label": "MetaApi Cloud Token (optional — for direct cloud sync)", "type": "password"},
-            {"key": "metaapi_account_id", "label": "MetaApi Account ID (optional)", "type": "text"},
-            {"key": "metaapi_region", "label": "MetaApi Region (new-york / london / singapore)", "type": "text"},
+            {"key": "server", "label": "Broker Server (e.g. VantageInternational-Live 15)", "type": "text"},
+            {"key": "login", "label": "Account Login ID", "type": "text"},
+            {"key": "investor_password", "label": "Investor Password (Read-Only)", "type": "password"},
         ],
         supports_live_api_sync=True, supports_csv_import=True, supports_pagination=False,
-        docs_note="Real-time MT5 sync works via our free downloadable Windows Python Agent (15s live push!), MQL5 EA, optional MetaApi Cloud, or HTML Statement upload.",
+        docs_note="Enter Server + Login ID + Investor Password. Connects directly via MetaApi Cloud (when METAAPI_TOKEN is set on the server), local Windows MT5, or the downloadable Python Agent.",
     )),
     "ibkr": IBKRAdapter(BrokerSpec(
         code="ibkr", name="Interactive Brokers", asset_classes=["stocks", "options", "futures", "forex", "cfd"],

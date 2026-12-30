@@ -254,6 +254,11 @@ def run_broker_sync_for_connection(
 
     started = datetime.now(timezone.utc)
     res = adapter.sync_trades(creds, since_iso=since_iso, symbol=sym)
+    if res.get("provisioned_account_id") and not creds.get("metaapi_account_id"):
+        creds["metaapi_account_id"] = res["provisioned_account_id"]
+        if res.get("provisioned_region"):
+            creds["metaapi_region"] = res["provisioned_region"]
+        conn.encrypted_credentials = encrypt_secret(json.dumps(creds))
     fetched = res.get("trades") or []
     imported = 0
     skipped = 0
@@ -579,6 +584,11 @@ def test_connection(conn_id: str, user: User = Depends(get_current_user), db: Se
     adapter = get_broker_adapter(conn.broker_code)
     creds = json.loads(decrypt_secret(conn.encrypted_credentials) or "{}") if conn.encrypted_credentials else {}
     res = adapter.test_connection(creds)
+    if res.get("provisioned_account_id") and not creds.get("metaapi_account_id"):
+        creds["metaapi_account_id"] = res["provisioned_account_id"]
+        if res.get("provisioned_region"):
+            creds["metaapi_region"] = res["provisioned_region"]
+        conn.encrypted_credentials = encrypt_secret(json.dumps(creds))
     conn.status = res["status"]
     conn.last_error = "" if res["ok"] else res["message"]
     db.commit()

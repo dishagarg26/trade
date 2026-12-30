@@ -181,3 +181,29 @@ def test_binance_auto_symbol_discovery():
         mock_cli.return_value.__enter__.return_value.get.side_effect = [acc_resp, trades_resp]
         res = bn.sync_trades({"api_key": "k1234", "api_secret": "s5678"}, symbol=None)
         assert res["ok"] is True and len(res["trades"]) == 1 and res["trades"][0]["symbol"] == "BTCUSDT"
+
+
+def test_mt5_direct_cloud_auto_provisioning_from_login_password_server():
+    from app.core.config import get_settings
+
+    mt5_ad = __import__("app.services.broker_adapters", fromlist=["BROKER_REGISTRY"]).BROKER_REGISTRY["mt5"]
+    prov_resp = MagicMock(status_code=201)
+    prov_resp.json.return_value = {"id": "meta-auto-123", "region": "london"}
+    info_resp = MagicMock(status_code=200)
+    info_resp.json.return_value = {"balance": 5400.25, "currency": "USD"}
+
+    with patch.object(get_settings(), "METAAPI_TOKEN", "srv_metaapi_token_test"), patch(
+        "app.services.broker_adapters.httpx.Client"
+    ) as mock_cli, patch.object(mt5_ad, "_try_local_mt5", return_value=None):
+        inst = mock_cli.return_value.__enter__.return_value
+        inst.post.return_value = prov_resp
+        inst.get.return_value = info_resp
+        res = mt5_ad.test_connection({
+            "server": "VantageInternational-Live 15",
+            "login": "99887766",
+            "investor_password": "ReadOnlyPass123",
+        })
+        assert res["ok"] is True
+        assert res["status"] == "verified"
+        assert res["provisioned_account_id"] == "meta-auto-123"
+        assert res["provisioned_region"] == "london"

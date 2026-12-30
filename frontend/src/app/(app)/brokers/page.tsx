@@ -343,6 +343,8 @@ export default function BrokersPage() {
                 <Label>{f.label}</Label>
                 <Input
                   type={f.type === "password" ? "password" : "text"}
+                  name={`broker_${selected.code}_${f.key}`}
+                  autoComplete={f.type === "password" ? "new-password" : "off"}
                   value={creds[f.key] || ""}
                   onChange={(e) => setCreds({ ...creds, [f.key]: e.target.value })}
                 />
@@ -381,6 +383,8 @@ export default function BrokersPage() {
                   <Label>{f.label}</Label>
                   <Input
                     type={f.type === "password" ? "password" : "text"}
+                    name={`edit_${editing.broker_code}_${f.key}`}
+                    autoComplete={f.type === "password" ? "new-password" : "off"}
                     placeholder={editing.masked_credentials?.[f.key] || "Not set"}
                     value={creds[f.key] || ""}
                     onChange={(e) => setCreds({ ...creds, [f.key]: e.target.value })}
@@ -459,8 +463,8 @@ export default function BrokersPage() {
             </div>
 
             <div className="rounded-lg border border-border p-3 space-y-1 text-[11px] text-muted">
-              <div className="font-semibold text-foreground">Option 3 (Zero-PC Cloud): MetaApi Cloud</div>
-              <p>Click <strong>Edit</strong> and enter your optional <code>metaapi_token</code> and <code>metaapi_account_id</code> to sync MT4/MT5 directly from the cloud.</p>
+              <div className="font-semibold text-foreground">Option 3 (Direct Zero-PC Cloud Login): MetaApi</div>
+              <p>Set <code>METAAPI_TOKEN</code> once in Vercel Environment Variables to connect MT4/MT5 directly from the cloud using only your Server + Login ID + Investor Password (no PC script needed).</p>
             </div>
           </div>
         )}

@@ -70,6 +70,10 @@ class Settings(BaseSettings):
     POLYGON_API_KEY: str = ""
     MARKET_DATA_CACHE_TTL_SECONDS: int = 300
 
+    # MetaApi Cloud (optional — enables 1-click direct MT4/MT5 cloud login using server + login + investor password)
+    METAAPI_TOKEN: str = ""
+    METAAPI_DEFAULT_REGION: str = "new-york"
+
     # Object Storage (optional: vercel_blob | s3 | local | auto)
     STORAGE_BACKEND: str = "auto"
     ALLOW_EPHEMERAL_STORAGE: bool = False  # Refuse /tmp screenshot writes in serverless production unless explicitly overridden
