@@ -69,3 +69,18 @@ All legacy rainbow gradients, radial aurora blobs, and decorative blur orbs were
 - Zero changes to MT5 Bridge Agent v4.0, Phase 13 reconciliation, or financial math
 - All existing database records and `$0.00` balance drift preserved
 - Production `main` (`97ae772`) untouched
+
+---
+
+## 6. Verification Results
+- **TypeScript & Next.js build:** `tsc --noEmit` PASS, `next build` PASS (`33 / 33` routes)
+- **Backend pytest:** `86 passed, 1 warning` (zero backend regressions)
+- **Preview Health:** `https://edgeledger-amguqlwsq-disha3.vercel.app` (`dpl_4HMHuq31G5Ph66tHAVGXmMQ4ER4X`) → `database: "postgresql"`, `cache: "redis"`, `cache_prefix: "el:preview:feat-phase16-premium-ui-redesign:"`
+- **Multi-viewport Browser Audit (authenticated, Dark & Light):**
+  - `1920 × 1080`: **PASS** (`0` overflow)
+  - `1440 × 900`: **PASS** (exact 4-row dashboard + dual sidebar + all 8 workspace switches + collapse/expand + `/trades/[id]` drilldown)
+  - `1280 × 800`: **PASS** (`0` overflow)
+  - `768 × 1024`: **PASS** (`0` overflow, responsive 3+2 KPIs)
+  - `390 × 844`: **PASS** (`0` overflow, dual rail+panel mobile drawer)
+  - **Console / API errors:** `0` JS console errors, `0` failed `/api/*` requests
+- **Polish fix applied:** Replaced native wrapping `<select>` carets in the global top header with crisp single-line `appearance-none` selects + `ChevronDown` icon.

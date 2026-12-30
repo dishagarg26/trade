@@ -47,6 +47,7 @@ import {
   X,
   TrendingUp,
   ChevronRight,
+  ChevronDown,
   Eye,
   Wifi,
   WifiOff,
@@ -582,31 +583,37 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
           {/* Right: Account, Date Range, Search, Add Trade, Notifications, Theme, Profile */}
           <div className="flex items-center gap-2 shrink-0">
-            <select
-              aria-label="Global account filter"
-              value={filters.account_id}
-              onChange={(e) => setFilter("account_id", e.target.value)}
-              className="hidden xl:block h-8 rounded-lg border border-border bg-[var(--bg-input)] px-2.5 text-xs text-foreground max-w-[165px]"
-            >
-              <option value="">All Accounts</option>
-              {accounts.map((a: any) => (
-                <option key={a.id} value={a.id}>{a.name} ({a.currency})</option>
-              ))}
-            </select>
+            <div className="hidden xl:flex relative items-center">
+              <select
+                aria-label="Global account filter"
+                value={filters.account_id}
+                onChange={(e) => setFilter("account_id", e.target.value)}
+                className="h-8 appearance-none rounded-lg border border-border bg-[var(--bg-input)] pl-2.5 pr-7 text-xs text-foreground whitespace-nowrap max-w-[165px] focus:outline-none focus:border-[#00D9C0]"
+              >
+                <option value="">All Accounts</option>
+                {accounts.map((a: any) => (
+                  <option key={a.id} value={a.id}>{a.name} ({a.currency})</option>
+                ))}
+              </select>
+              <ChevronDown className="h-3.5 w-3.5 text-muted pointer-events-none absolute right-2" />
+            </div>
 
-            <select
-              aria-label="Global date range"
-              value={datePreset}
-              onChange={(e) => handleDatePresetChange(e.target.value)}
-              className="hidden md:block h-8 rounded-lg border border-border bg-[var(--bg-input)] px-2 text-xs text-foreground"
-            >
-              <option value="all">All Dates</option>
-              <option value="today">Today</option>
-              <option value="7d">Last 7D</option>
-              <option value="30d">Last 30D</option>
-              <option value="90d">Last 90D</option>
-              <option value="ytd">YTD</option>
-            </select>
+            <div className="hidden md:flex relative items-center">
+              <select
+                aria-label="Global date range"
+                value={datePreset}
+                onChange={(e) => handleDatePresetChange(e.target.value)}
+                className="h-8 appearance-none rounded-lg border border-border bg-[var(--bg-input)] pl-2.5 pr-7 text-xs text-foreground whitespace-nowrap focus:outline-none focus:border-[#00D9C0]"
+              >
+                <option value="all">All Dates</option>
+                <option value="today">Today</option>
+                <option value="7d">Last 7D</option>
+                <option value="30d">Last 30D</option>
+                <option value="90d">Last 90D</option>
+                <option value="ytd">YTD</option>
+              </select>
+              <ChevronDown className="h-3.5 w-3.5 text-muted pointer-events-none absolute right-2" />
+            </div>
 
             <form onSubmit={handleSearchSubmit} className="hidden xl:flex relative items-center">
               <Search className="h-3.5 w-3.5 text-muted absolute left-2.5 pointer-events-none" />
