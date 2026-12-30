@@ -22,19 +22,27 @@ def generate_mt5_python_agent(
     login_hint: str = "",
 ) -> str:
     heartbeat_url = ingest_url.replace("/ingest", "/heartbeat")
-    return f'''r"""EdgeLedger Real-Time MetaTrader 5 Bridge Agent v3.1 (Windows / VPS — Strictly Read-Only).
+    market_base_url = ingest_url.split("/api/v1/")[0] + "/api/v1/mt5-market"
+    return f'''r"""EdgeLedger Real-Time MetaTrader 5 Bridge Agent v4.0 (Windows / VPS — Strictly Read-Only).
 
-Phase 13 Financial Integrity & Reliability Edition:
-- Sends ALL canonical MT5 raw deals (trading executions + balance/deposit/withdrawal/credit/charge/commission)
-  in safe, resumable batches of 100 with per-batch retry & exponential backoff.
-- Uses durable committed broker-deal cursors (`last_committed_deal_at` & `last_committed_deal_id`)
-  and `oldest_open_position_at` — NEVER wall-clock skipping uncommitted deals.
-- Never reports sync success when any batch failed; exits non-zero on `--once` failure.
-- Strictly read-only: never places, modifies, or closes orders.
+Phase 14 Multi-Asset Market Data + Phase 13 Financial Integrity Edition:
+- Trade Sync Loop (15s, strictly isolated):
+  - Canonical MT5 raw deals (trading + deposits/withdrawals/fees) in retried batches of 100
+  - Durable committed broker-deal cursors (`last_committed_deal_at`, `last_committed_deal_id`)
+  - Never reports sync success when any batch failed; exits non-zero on `--once` failure.
+- Market Data Loop (1.5s, strictly isolated so feed failures NEVER affect trade reconciliation):
+  - Discovers broker instruments via `symbols_get()` + `symbol_info()` preserving exact suffixes,
+    contract sizes, currencies, and digits.
+  - Streams live bid/ask/spread ticks via `symbol_info_tick()` every 1-2 seconds.
+  - Serves on-demand M1..MN1 OHLCV candles via `copy_rates_range()` & `copy_rates_from_pos()`.
+  - Serves optional tick history via `copy_ticks_range()` when requested.
+  - Streams live broker-reported balance, equity, margin, free_margin & open position P&L.
+- Strictly read-only: NEVER places, modifies, or closes real trades.
 """
 import argparse
 import os
 import sys
+import threading
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -43,17 +51,36 @@ from pathlib import Path
 import httpx
 import MetaTrader5 as mt5
 
-AGENT_VERSION = "3.1.0"
+AGENT_VERSION = "4.0.0"
 INGEST_URL = os.getenv("EDGELEDGER_INGEST_URL", "{ingest_url}")
 HEARTBEAT_URL = os.getenv("EDGELEDGER_HEARTBEAT_URL", "{heartbeat_url}")
+MARKET_BASE_URL = os.getenv("EDGELEDGER_MARKET_URL", "{market_base_url}")
 BRIDGE_KEY = os.getenv("EDGELEDGER_BRIDGE_KEY", "{bridge_key}")
 POLL_SECONDS = int(os.getenv("EDGELEDGER_POLL_SECONDS", "{poll_seconds}"))
+MARKET_POLL_SECONDS = max(1.5, float(os.getenv("EDGELEDGER_MARKET_POLL_SECONDS", "2.0")))
+ENABLE_MARKET_DATA = os.getenv("EDGELEDGER_ENABLE_MARKET_DATA", "1") != "0"
+DISCOVER_ALL_SYMBOLS = os.getenv("MT5_DISCOVER_ALL", "0") == "1"
+MAX_DISCOVER_SYMBOLS = 500
+PRIORITY_SYMBOLS = ("EURUSD", "XAUUSD", "GBPUSD", "USDJPY", "US30", "BTCUSD", "XAGUSD")
 LOOKBACK_DAYS = int(os.getenv("EDGELEDGER_LOOKBACK_DAYS", "365"))
 BATCH_SIZE = int(os.getenv("EDGELEDGER_BATCH_SIZE", "100"))
 MAX_BATCH_RETRIES = int(os.getenv("EDGELEDGER_MAX_BATCH_RETRIES", "3"))
-
 DEFAULT_SERVER_HINT = "{server_hint}"
 DEFAULT_LOGIN_HINT = "{login_hint}"
+
+_mt5_lock = threading.Lock()
+_stop_event = threading.Event()
+
+MT5_TF_CONSTS = {{
+    "1m": mt5.TIMEFRAME_M1, "2m": mt5.TIMEFRAME_M2, "3m": mt5.TIMEFRAME_M3,
+    "4m": mt5.TIMEFRAME_M4, "5m": mt5.TIMEFRAME_M5, "6m": mt5.TIMEFRAME_M6,
+    "10m": mt5.TIMEFRAME_M10, "12m": mt5.TIMEFRAME_M12, "15m": mt5.TIMEFRAME_M15,
+    "20m": mt5.TIMEFRAME_M20, "30m": mt5.TIMEFRAME_M30,
+    "1h": mt5.TIMEFRAME_H1, "2h": mt5.TIMEFRAME_H2, "3h": mt5.TIMEFRAME_H3,
+    "4h": mt5.TIMEFRAME_H4, "6h": mt5.TIMEFRAME_H6, "8h": mt5.TIMEFRAME_H8,
+    "12h": mt5.TIMEFRAME_H12, "1d": mt5.TIMEFRAME_D1, "1w": mt5.TIMEFRAME_W1,
+    "1M": mt5.TIMEFRAME_MN1,
+}}
 
 COMMON_TERMINAL_PATHS = [
     r"C:\\Program Files\\Vantage International MT5\\terminal64.exe",
@@ -124,6 +151,8 @@ def fetch_account_snapshot() -> tuple[dict, list]:
             "equity": round(float(info.equity), 2),
             "margin": round(float(getattr(info, "margin", 0)), 2),
             "free_margin": round(float(getattr(info, "margin_free", 0)), 2),
+            "margin_level": round(float(getattr(info, "margin_level", 0)), 2),
+            "profit": round(float(getattr(info, "profit", 0)), 2),
             "leverage": int(getattr(info, "leverage", 0)),
             "source": "windows_mt5_bridge",
         }}
@@ -182,9 +211,208 @@ def _parse_iso(val):
         return None
 
 
+def discover_and_push_symbols(client: httpx.Client, metrics: dict) -> list[str]:
+    """Discover available MT5 broker instruments via `symbols_get()` + `symbol_info()`."""
+    with _mt5_lock:
+        raw_syms = mt5.symbols_get() or []
+    payload_syms = []
+    selected_names = []
+    raw_syms = sorted(
+        raw_syms,
+        key=lambda x: (
+            0 if bool(getattr(x, "select", False)) else 1,
+            0 if any(str(getattr(x, "name", "")).upper().startswith(p) for p in PRIORITY_SYMBOLS) else 1,
+            str(getattr(x, "name", "")),
+        ),
+    )
+    if not DISCOVER_ALL_SYMBOLS:
+        raw_syms = raw_syms[:MAX_DISCOVER_SYMBOLS]
+    for s in raw_syms:
+        name = str(getattr(s, "name", "") or "").strip()
+        if not name:
+            continue
+        is_sel = bool(getattr(s, "select", False))
+        if is_sel:
+            selected_names.append(name)
+        payload_syms.append({{
+            "symbol": name,
+            "description": str(getattr(s, "description", "") or "")[:255],
+            "path": str(getattr(s, "path", "") or "")[:255],
+            "base_currency": str(getattr(s, "currency_base", "") or "")[:16],
+            "profit_currency": str(getattr(s, "currency_profit", "") or "")[:16],
+            "margin_currency": str(getattr(s, "currency_margin", "") or "")[:16],
+            "digits": int(getattr(s, "digits", 5) or 5),
+            "point": float(getattr(s, "point", 0.00001) or 0.00001),
+            "tick_size": float(getattr(s, "trade_tick_size", 0.00001) or 0.00001),
+            "tick_value": float(getattr(s, "trade_tick_value", 0) or 0),
+            "contract_size": float(getattr(s, "trade_contract_size", 1) or 1),
+            "volume_min": float(getattr(s, "volume_min", 0.01) or 0.01),
+            "volume_max": float(getattr(s, "volume_max", 100) or 100),
+            "volume_step": float(getattr(s, "volume_step", 0.01) or 0.01),
+            "spread_points": int(getattr(s, "spread", 0) or 0),
+            "trade_mode": int(getattr(s, "trade_mode", 4) or 0),
+            "is_selected": is_sel,
+            "bid": float(getattr(s, "bid", 0) or 0) or None,
+            "ask": float(getattr(s, "ask", 0) or 0) or None,
+            "last": float(getattr(s, "last", 0) or 0) or None,
+            "quote_time": int(getattr(s, "time", 0) or 0) or None,
+        }})
+    # Push in batches of 250 (serverless-friendly)
+    for i in range(0, len(payload_syms), 250):
+        batch = payload_syms[i : i + 250]
+        r = client.post(
+            f"{{MARKET_BASE_URL}}/ingest/symbols",
+            headers=_headers(),
+            json={{"account_metrics": metrics, "agent_version": AGENT_VERSION, "symbols": batch}},
+        )
+        if r.status_code != 200:
+            print(f"[WARN] Market symbols batch HTTP {{r.status_code}}: {{r.text[:160]}}")
+            break
+    print(f"[{{_ts()}}] Market symbols synced: {{len(payload_syms)}} (Market Watch: {{len(selected_names)}})")
+    return selected_names[:40]
+
+
+def _push_rates(client: httpx.Client, metrics: dict, sym: str, tf_code: str, rates, req_id=None) -> None:
+    if rates is None or len(rates) == 0:
+        return
+    rows = []
+    for bar in rates:
+        rows.append({{
+            "time": int(bar["time"]),
+            "open": float(bar["open"]),
+            "high": float(bar["high"]),
+            "low": float(bar["low"]),
+            "close": float(bar["close"]),
+            "tick_volume": float(bar["tick_volume"]),
+            "real_volume": float(bar["real_volume"]),
+            "spread": int(bar["spread"]),
+        }})
+    for i in range(0, len(rows), 1000):
+        is_last = (i + 1000) >= len(rows)
+        client.post(
+            f"{{MARKET_BASE_URL}}/ingest/rates",
+            headers=_headers(),
+            json={{
+                "account_metrics": metrics,
+                "symbol": sym,
+                "timeframe": tf_code,
+                "rates": rows[i : i + 1000],
+                "request_id": req_id if is_last else None,
+            }},
+        )
+
+
+def _push_ticks(client: httpx.Client, metrics: dict, sym: str, start_dt: datetime, end_dt: datetime, req_id=None) -> None:
+    with _mt5_lock:
+        ticks = mt5.copy_ticks_range(sym, start_dt, end_dt, mt5.COPY_TICKS_ALL)
+    if ticks is None or len(ticks) == 0:
+        return
+    batch = []
+    for tk in ticks[-2000:]:
+        batch.append({{
+            "time_msc": int(tk["time_msc"]),
+            "bid": float(tk["bid"]),
+            "ask": float(tk["ask"]),
+            "last": float(tk["last"]),
+            "volume": float(tk["volume_real"] if "volume_real" in tk.dtype.names and tk["volume_real"] else tk["volume"]),
+            "flags": int(tk["flags"]),
+        }})
+    if batch:
+        client.post(
+            f"{{MARKET_BASE_URL}}/ingest/ticks",
+            headers=_headers(),
+            json={{"account_metrics": metrics, "symbol": sym, "ticks": batch, "request_id": req_id}},
+        )
+
+
+def market_data_worker(initial_selected: list[str]) -> None:
+    """Isolated 1-2s live market-data & on-demand history worker (NEVER affects trade sync)."""
+    watchlist = list(initial_selected)
+    last_cmd_poll = 0.0
+    last_sym_refresh = time.monotonic()
+    last_rate_refresh = 0.0
+    last_sent_sig = ""
+    last_sent_at = 0.0
+    while not _stop_event.is_set():
+        try:
+            with _mt5_lock:
+                metrics, positions = fetch_account_snapshot()
+            with httpx.Client(timeout=20.0) as client:
+                now_m = time.monotonic()
+                if now_m - last_sym_refresh > 300:
+                    watchlist = discover_and_push_symbols(client, metrics) or watchlist
+                    last_sym_refresh = now_m
+                if now_m - last_cmd_poll > 5:
+                    cmd_r = client.get(f"{{MARKET_BASE_URL}}/commands", headers=_headers())
+                    if cmd_r.status_code == 200:
+                        cmd = cmd_r.json()
+                        if cmd.get("watchlist"):
+                            watchlist = list(dict.fromkeys(cmd["watchlist"]))[:40]
+                        for req in cmd.get("requests") or []:
+                            sym = req.get("symbol", "")
+                            tf_code = req.get("timeframe", "15m")
+                            tf_const = MT5_TF_CONSTS.get(tf_code)
+                            if not sym or tf_const is None:
+                                continue
+                            with _mt5_lock:
+                                mt5.symbol_select(sym, True)
+                                s_dt = _parse_iso(req.get("start_date"))
+                                e_dt = _parse_iso(req.get("end_date")) or datetime.now(timezone.utc)
+                                if s_dt:
+                                    rates = mt5.copy_rates_range(sym, tf_const, s_dt, e_dt)
+                                else:
+                                    rates = mt5.copy_rates_from_pos(sym, tf_const, 0, min(int(req.get("count") or 300), 2000))
+                            _push_rates(client, metrics, sym, tf_code, rates, req_id=req.get("id"))
+                            if req.get("include_ticks") and s_dt:
+                                _push_ticks(client, metrics, sym, s_dt, e_dt, req_id=req.get("id"))
+                    last_cmd_poll = now_m
+
+                quotes = []
+                for sym in watchlist[:40]:
+                    with _mt5_lock:
+                        tick = mt5.symbol_info_tick(sym)
+                        sinfo = mt5.symbol_info(sym)
+                    if tick is not None:
+                        quotes.append({{
+                            "symbol": sym,
+                            "bid": float(tick.bid) if tick.bid > 0 else None,
+                            "ask": float(tick.ask) if tick.ask > 0 else None,
+                            "last": float(tick.last) if tick.last > 0 else None,
+                            "volume": float(getattr(tick, "volume_real", 0) or getattr(tick, "volume", 0)),
+                            "spread_points": int(getattr(sinfo, "spread", 0)) if sinfo is not None else None,
+                            "quote_time": int(getattr(tick, "time_msc", 0) or int(getattr(tick, "time", 0)) * 1000),
+                            "market_open": (int(getattr(sinfo, "trade_mode", 4)) != 0) if sinfo is not None else True,
+                        }})
+                if quotes:
+                    sig = "|".join(f"{{q['symbol']}}:{{q['bid']}}:{{q['ask']}}" for q in quotes)
+                    if sig != last_sent_sig or (now_m - last_sent_at) >= 10.0:
+                        client.post(
+                            f"{{MARKET_BASE_URL}}/ingest/quotes",
+                            headers=_headers(),
+                            json={{
+                                "account_metrics": metrics,
+                                "agent_version": AGENT_VERSION,
+                                "quotes": quotes,
+                                "open_positions": positions,
+                            }},
+                        )
+                        last_sent_sig = sig
+                        last_sent_at = now_m
+                if now_m - last_rate_refresh > 60 and watchlist:
+                    for sym in watchlist[:5]:
+                        with _mt5_lock:
+                            rates = mt5.copy_rates_from_pos(sym, mt5.TIMEFRAME_M1, 0, 120)
+                        _push_rates(client, metrics, sym, "1m", rates)
+                    last_rate_refresh = now_m
+        except Exception as mexc:
+            # Isolated: market feed error NEVER affects trade sync loop!
+            print(f"[WARN] Market feed cycle skipped: {{mexc}}")
+        _stop_event.wait(MARKET_POLL_SECONDS)
+
+
 def main():
-    parser = argparse.ArgumentParser(description="EdgeLedger Read-Only MT5 Bridge Agent v3")
-    parser.add_argument("--once", action="store_true", help="Run a single heartbeat + canonical sync cycle and exit")
+    parser = argparse.ArgumentParser(description="EdgeLedger Read-Only MT5 Bridge Agent v4")
+    parser.add_argument("--once", action="store_true", help="Run a single heartbeat + canonical sync + symbol discovery cycle and exit")
     args = parser.parse_args()
 
     if not BRIDGE_KEY or BRIDGE_KEY == "PASTE_YOUR_BRIDGE_KEY_HERE":
@@ -206,12 +434,26 @@ def main():
     if DEFAULT_LOGIN_HINT and str(info.login) != DEFAULT_LOGIN_HINT:
         print(f"[WARN] Terminal login '#{{info.login}}' differs from EdgeLedger hint '#{{DEFAULT_LOGIN_HINT}}' (server enforces strict validation).")
 
+    market_thread = None
+    if ENABLE_MARKET_DATA and not args.once:
+        try:
+            with _mt5_lock:
+                init_metrics, _ = fetch_account_snapshot()
+            with httpx.Client(timeout=20.0) as init_cli:
+                sel = discover_and_push_symbols(init_cli, init_metrics)
+            market_thread = threading.Thread(target=market_data_worker, args=(sel,), daemon=True)
+            market_thread.start()
+            print(f"[{{_ts()}}] Isolated MT5 Market Data worker started (interval={{MARKET_POLL_SECONDS}}s)")
+        except Exception as mexc:
+            print(f"[WARN] Market data init skipped (trade sync unaffected): {{mexc}}")
+
     last_since = datetime.now(timezone.utc) - timedelta(days=LOOKBACK_DAYS)
     first_cycle = True
     try:
         while True:
             try:
-                metrics, positions = fetch_account_snapshot()
+                with _mt5_lock:
+                    metrics, positions = fetch_account_snapshot()
                 with httpx.Client(timeout=45.0) as client:
                     # 1. Send heartbeat first so UI updates immediately & returns durable cursor
                     hb = client.post(
@@ -249,7 +491,8 @@ def main():
                                 last_since = cand
 
                     # 2. Push canonical raw deals in safe, retried batches of BATCH_SIZE
-                    deals = fetch_canonical_deals(last_since)
+                    with _mt5_lock:
+                        deals = fetch_canonical_deals(last_since)
                     total_inserted = 0
                     total_skipped = 0
                     total_cf = 0
@@ -310,9 +553,20 @@ def main():
                 if args.once:
                     sys.exit(1)
             if args.once:
+                if ENABLE_MARKET_DATA:
+                    try:
+                        with _mt5_lock:
+                            m_once, _ = fetch_account_snapshot()
+                        with httpx.Client(timeout=20.0) as mcli:
+                            discover_and_push_symbols(mcli, m_once)
+                    except Exception as mexc:
+                        print(f"[WARN] Market symbol discovery skipped: {{mexc}}")
                 break
             time.sleep(POLL_SECONDS)
     finally:
+        _stop_event.set()
+        if market_thread is not None:
+            market_thread.join(timeout=3.0)
         mt5.shutdown()
 
 

@@ -20,6 +20,7 @@ from app.api.v1 import (
     imports,
     jobs,
     live_market,
+    mt5_market,
     notebook,
     psychology,
     replay,
@@ -109,6 +110,7 @@ app.include_router(subscriptions.router, prefix=API_PREFIX)
 app.include_router(jobs.router, prefix=API_PREFIX)
 app.include_router(sharing.router, prefix=API_PREFIX)
 app.include_router(live_market.router, prefix=API_PREFIX)
+app.include_router(mt5_market.router, prefix=API_PREFIX)
 app.include_router(live_market.ws_router)
 app.include_router(ws.router)
 
@@ -120,5 +122,6 @@ def health():
         "service": settings.APP_NAME,
         "database": "sqlite" if settings.is_sqlite else "postgresql",
         "cache": cache.mode,
+        "cache_prefix": cache.key_prefix,
         "llm_configured": settings.LLM_PROVIDER.lower() not in ("none", "", "disabled") and bool(settings.LLM_API_KEY),
     }
