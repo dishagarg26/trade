@@ -7,6 +7,7 @@ from decimal import Decimal
 from typing import Optional
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     CheckConstraint,
     Date,
@@ -811,3 +812,73 @@ class ShareInvitation(Base):
     accepted_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     revoked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
+
+
+# ---------------------------------------------------------------------------
+# 11. Phase 14 — Isolated MT5 Multi-Asset Market Data (Strictly Read-Only)
+# ---------------------------------------------------------------------------
+class Mt5Instrument(Base):
+    """User-isolated broker symbol catalog & latest live quote metadata from MT5.
+
+    Preserves exact broker symbol names, suffixes, contract sizes, currencies,
+    and price precision (`digits`) without affecting trade reconciliation tables.
+    """
+    __tablename__ = "mt5_instruments"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False)
+    connection_id: Mapped[Optional[str]] = mapped_column(String(36), ForeignKey("broker_connections.id", ondelete="SET NULL"), index=True, nullable=True)
+    broker_server: Mapped[str] = mapped_column(String(120), default="", index=True, nullable=False)
+    symbol: Mapped[str] = mapped_column(String(64), index=True, nullable=False)  # Exact broker symbol (preserves suffixes e.g. XAUUSD+, EURUSD.r)
+    description: Mapped[str] = mapped_column(String(255), default="", nullable=False)
+    path: Mapped[str] = mapped_column(String(255), default="", nullable=False)  # MT5 group path e.g. Forex\Majors
+    asset_class: Mapped[str] = mapped_column(String(32), default="other", index=True, nullable=False)  # forex | metals | indices | commodities | crypto | cfd | stocks | other
+    base_currency: Mapped[str] = mapped_column(String(16), default="", nullable=False)
+    profit_currency: Mapped[str] = mapped_column(String(16), default="", nullable=False)
+    margin_currency: Mapped[str] = mapped_column(String(16), default="", nullable=False)
+    digits: Mapped[int] = mapped_column(Integer, default=5, nullable=False)
+    point: Mapped[Decimal] = mapped_column(Numeric(20, 10), default=Decimal("0.00001"), nullable=False)
+    tick_size: Mapped[Decimal] = mapped_column(Numeric(20, 10), default=Decimal("0.00001"), nullable=False)
+    tick_value: Mapped[Decimal] = mapped_column(Numeric(20, 8), default=Decimal("0"), nullable=False)
+    contract_size: Mapped[Decimal] = mapped_column(Numeric(20, 6), default=Decimal("1"), nullable=False)
+    volume_min: Mapped[Decimal] = mapped_column(Numeric(20, 6), default=Decimal("0.01"), nullable=False)
+    volume_max: Mapped[Decimal] = mapped_column(Numeric(20, 6), default=Decimal("100"), nullable=False)
+    volume_step: Mapped[Decimal] = mapped_column(Numeric(20, 6), default=Decimal("0.01"), nullable=False)
+    spread_points: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    trade_mode: Mapped[int] = mapped_column(Integer, default=4, nullable=False)
+    is_selected: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    market_open: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    bid: Mapped[Optional[Decimal]] = mapped_column(Numeric(20, 8), nullable=True)
+    ask: Mapped[Optional[Decimal]] = mapped_column(Numeric(20, 8), nullable=True)
+    last: Mapped[Optional[Decimal]] = mapped_column(Numeric(20, 8), nullable=True)
+    volume: Mapped[Decimal] = mapped_column(Numeric(24, 4), default=Decimal("0"), nullable=False)
+    quote_time: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("user_id", "broker_server", "symbol", name="uq_mt5_inst_user_srv_sym"),
+        Index("ix_mt5_inst_user_asset", "user_id", "asset_class"),
+    )
+
+
+class Mt5Tick(Base):
+    """User-isolated historical MT5 tick snapshots from `copy_ticks_range()`."""
+    __tablename__ = "mt5_ticks"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False)
+    broker_server: Mapped[str] = mapped_column(String(120), default="", nullable=False)
+    symbol: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    tick_time_msc: Mapped[int] = mapped_column(BigInteger, index=True, nullable=False)
+    timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True, nullable=False)
+    bid: Mapped[Decimal] = mapped_column(Numeric(20, 8), nullable=False)
+    ask: Mapped[Decimal] = mapped_column(Numeric(20, 8), nullable=False)
+    last: Mapped[Decimal] = mapped_column(Numeric(20, 8), default=Decimal("0"), nullable=False)
+    volume: Mapped[Decimal] = mapped_column(Numeric(24, 4), default=Decimal("0"), nullable=False)
+    flags: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("user_id", "broker_server", "symbol", "tick_time_msc", name="uq_mt5_tick_dedup"),
+        Index("ix_mt5_ticks_user_sym_ts", "user_id", "symbol", "tick_time_msc"),
+    )

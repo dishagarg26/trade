@@ -6,6 +6,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Activity, Wifi, WifiOff, RefreshCw, ArrowUpRight, ArrowDownRight, AlertTriangle } from "lucide-react";
 import { apiFetch } from "@/lib/api";
 import { CandlestickChart } from "@/components/charts/CandlestickChart";
+import { Mt5LiveMarketPanel } from "@/components/live-market/Mt5LiveMarketPanel";
 import { Badge, Button, Card, CardContent, CardHeader, CardTitle, Select } from "@/components/ui/primitives";
 import { cn } from "@/lib/utils";
 
@@ -92,6 +93,7 @@ function fmtBalance(val: number | null | undefined, currency = "USD") {
 }
 
 export default function LiveMarketPage() {
+  const [provider, setProvider] = useState<"binance" | "mt5">("binance");
   const [symbol, setSymbol] = useState("BTCUSDT");
   const [interval, setIntervalTf] = useState("1m");
   const [indicators, setIndicators] = useState<string[]>(["ema", "vwap"]);
@@ -299,19 +301,51 @@ export default function LiveMarketPage() {
           <h1 className="text-xl font-bold tracking-tight flex items-center gap-2">
             <Activity className="h-5 w-5 text-accent" /> Live Market Dashboard
           </h1>
-          <p className="text-xs text-muted">Real-time Binance Public Spot WebSocket feed with automatic REST fallback. Zero synthetic prices.</p>
+          <p className="text-xs text-muted">
+            {provider === "binance"
+              ? "Real-time Binance Public Spot WebSocket feed with automatic REST fallback. Zero synthetic prices."
+              : "Real-time read-only MetaTrader 5 multi-asset broker quotes (Forex, Metals, Indices, Commodities, Crypto & CFDs)."}
+          </p>
         </div>
         <div className="flex items-center gap-2 flex-wrap">
-          <Badge variant={wsState === "live" ? "profit" : wsState === "stale" ? "loss" : wsState === "connecting" ? "accent" : "warn"}>
-            {wsState === "live" ? <Wifi className="h-3 w-3" /> : wsState === "stale" ? <AlertTriangle className="h-3 w-3" /> : <WifiOff className="h-3 w-3" />}
-            {wsState === "live" ? `LIVE WS (${wsMsgCount})` : wsState === "stale" ? "STALE FEED" : wsState === "connecting" ? "Connecting…" : "REST Polling"}
-          </Badge>
-          <Badge variant="outline">Binance Public (No API Key)</Badge>
-          <Button size="sm" variant="outline" onClick={() => { retryRef.current = 0; setReconnectNonce((n) => n + 1); refetchKlines(); }}>
-            <RefreshCw className={cn("h-3.5 w-3.5", klinesLoading && "animate-spin")} /> Reconnect
-          </Button>
+          <div className="inline-flex rounded-lg border border-border bg-elevated p-0.5">
+            <button
+              onClick={() => setProvider("binance")}
+              className={cn(
+                "px-3 py-1 rounded-md text-xs font-medium transition-colors",
+                provider === "binance" ? "bg-accent text-white" : "text-muted hover:text-foreground"
+              )}
+            >
+              Binance Public
+            </button>
+            <button
+              onClick={() => setProvider("mt5")}
+              className={cn(
+                "px-3 py-1 rounded-md text-xs font-medium transition-colors",
+                provider === "mt5" ? "bg-accent text-white" : "text-muted hover:text-foreground"
+              )}
+            >
+              MetaTrader 5 (Broker)
+            </button>
+          </div>
+          {provider === "binance" && (
+            <>
+              <Badge variant={wsState === "live" ? "profit" : wsState === "stale" ? "loss" : wsState === "connecting" ? "accent" : "warn"}>
+                {wsState === "live" ? <Wifi className="h-3 w-3" /> : wsState === "stale" ? <AlertTriangle className="h-3 w-3" /> : <WifiOff className="h-3 w-3" />}
+                {wsState === "live" ? `LIVE WS (${wsMsgCount})` : wsState === "stale" ? "STALE FEED" : wsState === "connecting" ? "Connecting…" : "REST Polling"}
+              </Badge>
+              <Button size="sm" variant="outline" onClick={() => { retryRef.current = 0; setReconnectNonce((n) => n + 1); refetchKlines(); }}>
+                <RefreshCw className={cn("h-3.5 w-3.5", klinesLoading && "animate-spin")} /> Reconnect
+              </Button>
+            </>
+          )}
         </div>
       </div>
+
+      {provider === "mt5" ? (
+        <Mt5LiveMarketPanel />
+      ) : (
+        <>
 
       {/* Watchlist Strip */}
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
@@ -525,6 +559,8 @@ export default function LiveMarketPage() {
             </CardContent>
           )}
         </Card>
+      )}
+        </>
       )}
     </div>
   );

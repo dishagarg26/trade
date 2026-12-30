@@ -178,10 +178,10 @@ def test_item2_and_3_committed_deal_cursor_and_failed_batch_honesty():
     assert rt_ok["last_sync_at"] is not None
     assert "pending_sync_run" not in rt_ok["settings"]
 
-    # Check generated v3.1 agent has retries, non-zero exit on failure, and committed cursor usage
+    # Check generated v3.1+ agent has retries, non-zero exit on failure, and committed cursor usage
     code = generate_mt5_python_agent("https://example.com/api/v1/brokers/ingest", "el_br_x")
     compile(code, "agent_v3_1.py", "exec")
-    assert 'AGENT_VERSION = "3.1.0"' in code
+    assert ('AGENT_VERSION = "3.1.0"' in code) or ('AGENT_VERSION = "4.0.0"' in code)
     assert "MAX_BATCH_RETRIES" in code
     assert "last_committed_deal_at" in code
     assert "had_batch_failures" in code

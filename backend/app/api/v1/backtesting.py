@@ -100,7 +100,12 @@ def _get_session_candles(db: Session, s: BacktestingSession, user_id: str) -> li
     if snaps:
         return snaps
     # Legacy fallback for sessions created before snapshot upgrade
-    eff_source = f"csv_upload:{user_id[:8]}" if s.data_source == "csv_upload" else s.data_source
+    if s.data_source == "csv_upload":
+        eff_source = f"csv_upload:{user_id[:8]}"
+    elif s.data_source == "mt5_broker":
+        eff_source = f"mt5:{user_id[:8]}"
+    else:
+        eff_source = s.data_source
     return ensure_candles(db, s.symbol, s.timeframe, eff_source, count=max(s.total_bars, 200), owner_user_id=user_id)
 
 
@@ -310,8 +315,13 @@ def create_session(payload: SessionCreate, user: User = Depends(get_current_user
     from app.core.entitlements import enforce_backtest_limit
 
     enforce_backtest_limit(db, user)
-    sym = payload.symbol.upper().strip()
-    eff_source = f"csv_upload:{user.id[:8]}" if payload.data_source == "csv_upload" else payload.data_source
+    sym = payload.symbol.strip() if payload.data_source == "mt5_broker" else payload.symbol.upper().strip()
+    if payload.data_source == "csv_upload":
+        eff_source = f"csv_upload:{user.id[:8]}"
+    elif payload.data_source == "mt5_broker":
+        eff_source = f"mt5:{user.id[:8]}"
+    else:
+        eff_source = payload.data_source
     candles = ensure_candles(
         db, sym, payload.timeframe, eff_source,
         count=payload.total_bars, base_price=payload.base_price, owner_user_id=user.id,

@@ -26,7 +26,7 @@ from sqlalchemy.orm import Session
 from app.api.v1.helpers import serialize_trade
 from app.core.database import get_db
 from app.core.deps import get_current_user
-from app.models.entities import JournalEntry, MarketCandle, Trade, User
+from app.models.entities import JournalEntry, MarketCandle, Mt5Tick, Trade, User
 from app.services.backtest_engine import generate_synthetic_candles
 from app.services.indicators import atr, bollinger_bands, ema, macd, rsi, sma, vwap
 from app.services.market_data import (
@@ -116,14 +116,14 @@ def ensure_candles(
     start_dt: Optional[datetime] = None,
     owner_user_id: Optional[str] = None,
 ) -> list[MarketCandle]:
-    """User-isolated candle loader. Private/uploaded/user-synthetic candles are strictly scoped."""
-    sym = symbol.upper().strip()
+    """User-isolated candle loader. Private/uploaded/MT5/user-synthetic candles are strictly scoped."""
+    sym = symbol.strip() if data_source.startswith("mt5:") else symbol.upper().strip()
     q = db.query(MarketCandle).filter(
         MarketCandle.symbol == sym,
         MarketCandle.timeframe == timeframe,
         MarketCandle.data_source == data_source,
     )
-    if data_source == "csv_upload":
+    if data_source == "csv_upload" or data_source.startswith("csv_upload:") or data_source.startswith("mt5:"):
         if not owner_user_id:
             return []
         q = q.filter(MarketCandle.owner_user_id == owner_user_id)
@@ -496,7 +496,12 @@ def get_candles(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    eff_source = f"csv_upload:{user.id[:8]}" if data_source == "csv_upload" else data_source
+    if data_source == "csv_upload":
+        eff_source = f"csv_upload:{user.id[:8]}"
+    elif data_source == "mt5_broker":
+        eff_source = f"mt5:{user.id[:8]}"
+    else:
+        eff_source = data_source
     candles = ensure_candles(
         db,
         symbol,
@@ -544,13 +549,15 @@ def get_trade_replay(
         raise HTTPException(status_code=404, detail="Trade not found.")
 
     user_csv_source = f"csv_upload:{user.id[:8]}"
+    user_mt5_source = f"mt5:{user.id[:8]}"
     real_candles = (
         db.query(MarketCandle)
         .filter(
             MarketCandle.symbol == trade.symbol,
             MarketCandle.timeframe == timeframe,
             or_(
-                MarketCandle.data_source == user_csv_source,
+                (MarketCandle.data_source == user_mt5_source) & (MarketCandle.owner_user_id == user.id),
+                (MarketCandle.data_source == user_csv_source) & (MarketCandle.owner_user_id == user.id),
                 (MarketCandle.owner_user_id.is_(None) & (MarketCandle.data_source != "synthetic_demo")),
             ),
         )
@@ -565,12 +572,22 @@ def get_trade_replay(
         if (c.timestamp if c.timestamp.tzinfo else c.timestamp.replace(tzinfo=timezone.utc)) >= (et_utc - timedelta(days=2))
         and (c.timestamp if c.timestamp.tzinfo else c.timestamp.replace(tzinfo=timezone.utc)) <= (xt_utc + timedelta(days=2))
     ]
+    def _public_source(ds: str) -> str:
+        if ds.startswith("mt5:"):
+            return "mt5_broker"
+        if ds.startswith("csv_upload"):
+            return "csv_upload"
+        return ds
+
     if overlapping_real:
-        data_source = "csv_upload" if overlapping_real[0].data_source.startswith("csv_upload") else overlapping_real[0].data_source
-        candles = overlapping_real
+        # Prefer actual MT5 broker candles when both MT5 and another source overlap
+        mt5_overlap = [c for c in overlapping_real if c.data_source == user_mt5_source]
+        chosen = mt5_overlap if mt5_overlap else overlapping_real
+        data_source = _public_source(chosen[0].data_source)
+        candles = chosen
     elif real_candles:
         # Keep real candles for honest "no_coverage" status rather than fabricating synthetic OHLCV over real data
-        data_source = "csv_upload" if real_candles[0].data_source.startswith("csv_upload") else real_candles[0].data_source
+        data_source = _public_source(real_candles[0].data_source)
         candles = real_candles
     else:
         data_source = "synthetic_demo"
@@ -675,7 +692,11 @@ def get_trade_replay(
                 else f"Candles from {data_source} do not fully cover this trade window ({cov_status}). MFE/MAE labeled honestly."
             )
         ),
-        "tick_replay_note": "Tick-level, time-and-sales, and order-book replay require a licensed L1/L2 market data feed.",
+        "tick_replay_note": (
+            "Verified MT5 terminal ticks available for this symbol via /api/v1/mt5-market/ticks."
+            if db.query(Mt5Tick.id).filter(Mt5Tick.user_id == user.id, Mt5Tick.symbol == trade.symbol).first()
+            else "Tick-level replay requires cached MT5 terminal ticks (request with include_ticks=true) or a licensed L1/L2 feed."
+        ),
         "candles": chart,
         "markers": markers,
         "indicators": _compute_indicators(chart, [i for i in indicators.split(",") if i.strip()]),
