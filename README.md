@@ -20,6 +20,7 @@ An original, full-stack, multi-asset trading journal, performance analytics, his
 | **Architecture & ER Diagram** | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
 | **Phase 9 Integrations Guide** | [docs/PHASE9_INTEGRATIONS.md](docs/PHASE9_INTEGRATIONS.md) |
 | **Phase 9 Rollback Plan** | [docs/PHASE9_ROLLBACK_PLAN.md](docs/PHASE9_ROLLBACK_PLAN.md) |
+| **Phase 12 Reconciliation Report** | [docs/PHASE12_RECONCILIATION_REPORT.md](docs/PHASE12_RECONCILIATION_REPORT.md) |
 | **Feature Gap Matrix** | [docs/GAP_MATRIX.md](docs/GAP_MATRIX.md) |
 
 ### Live Demo Workspace (Synthetic Data Only)
@@ -75,7 +76,7 @@ docker compose up --build -d
 cd backend
 .venv/Scripts/python -m pytest -v
 ```
-Current suite: **45/45 backend tests passing** (Phases 1–11, including math engine, cross-user isolation, storage security, job locking/retries, Stripe HMAC webhooks, IBKR Flex XML, mentor sharing, live Binance market data, and Vantage Markets MT5 MetaApi Cloud + Windows Bridge heartbeat/dedup sync).
+Current suite: **55/55 backend tests passing** (Phases 1–12, including math engine, cross-user isolation, storage security, job locking/retries, Stripe HMAC webhooks, IBKR Flex XML, mentor sharing, live Binance market data, canonical MT5 `broker_deals` ledger, `v2.0 → v3.0` zero-duplicate upgrade, aggregate backtesting margin reservations, candle-coverage-validated MFE/MAE, strict MT5 account identity validation, timezone/multi-currency reports, and SMTP email delivery status).
 
 Frontend verification:
 ```bash
@@ -86,7 +87,8 @@ Current build: **31/31 Next.js routes compiling cleanly** with zero TypeScript e
 
 ---
 
-## Key Capabilities (Phases 1–11)
+## Key Capabilities (Phases 1–12)
+- **Aurora Quant High-Contrast UI**: Dark & light themes with layered aurora surfaces, solid high-contrast form controls (`--bg-input` + `color-scheme` + autofill overrides), color-coded sidebar sections, gradient KPI accent stripes, and multi-stop Recharts visuals.
 - **Decimal-safe Trading Math Engine** (`backend/app/services/math_engine.py`): Exact FIFO execution reconstruction, partial closes, proportional commission allocation, position reversals, contract multipliers, FX conversion, cash-flow-neutral drawdown, Sharpe, Sortino, MFE/MAE, R-multiples, streaks, and holding durations.
 - **Strict User-Level Data Isolation**: Every query is filtered by authenticated `user_id` (verified by cross-user isolation tests), plus SSRF URL allowlists (`backend/app/core/url_guard.py`).
 - **Permanent Private Object Storage** (`backend/app/services/storage_service.py`): S3-compatible (AWS S3 / R2 / Neon Object Storage via pure stdlib SigV4) and Vercel Blob backends, magic-byte validation, private authenticated streaming, and automatic `HTTP 503` blocking of ephemeral `/tmp` writes in serverless production.
@@ -96,9 +98,12 @@ Current build: **31/31 Next.js routes compiling cleanly** with zero TypeScript e
 - **Trade Replay & Anti-Look-Ahead Backtesting**: TradingView Lightweight Charts candlestick replay (`SMA`, `EMA`, `RSI`, `MACD`, `Bollinger Bands`, `VWAP`, `ATR`), MFE/MAE markers, real-only market data fallback, symbol search, immutable backtest snapshots, gap-aware stop-loss execution, and margin checks.
 - **Real-Time Broker Integrations & MT5 Bridge** (`/brokers`, `backend/app/services/broker_adapters/`, `backend/app/services/mt_bridge_service.py`): Strictly read-only, Fernet-encrypted adapters (`MT4`, `MT5`, `IBKR` Flex Web Service XML, `Binance` auto-symbol discovery, `Bybit V5`, `Zerodha Kite`, `Upstox v2`, `Angel One`), persistent `BrokerSyncLog` history, and MT4/MT5 Detailed HTML Statement upload. **MetaTrader 5 (Vantage Markets)** supports two read-only modes:
   - **Mode 1 — MetaApi Cloud:** Uses server-side `METAAPI_TOKEN` to reuse/provision, deploy, wait for sync, and fetch balance, equity, open positions, historical deals, commissions, swaps, and realized P&L.
-  - **Mode 2 — Self-Hosted Windows / VPS MT5 Bridge (`edgeledger_mt5_agent.py` v2.0):** Uses official `MetaTrader5` read-only APIs (`account_info()`, `positions_get()`, `history_deals_get()`) with 15-second incremental deal deduplication, live heartbeats (`POST /api/v1/brokers/heartbeat`), `--once` diagnostic mode, and strict status badges (`Configured`, `Connecting`, `Connected and verified`, `Synchronizing`, `Disconnected`, `Authentication failed`; **`Bridge Active`** shown only when a valid heartbeat `< 60s` old exists). Verified live against Vantage Markets MT5. Sample CSVs are provided in [`sample_data/`](sample_data/).
+  - **Mode 2 — Self-Hosted Windows / VPS MT5 Bridge (`edgeledger_mt5_agent.py` v3.0):** Strictly read-only (`account_info()`, `positions_get()`, `history_deals_get()`) streaming canonical raw deals (trading + deposit/withdrawal/adjustment/charge/commission cash flows) in safe batches of 100, durable server-returned `sync_cursor_at` / `oldest_open_position_at` incremental sync, strict MT5 login/server identity checks (`HTTP 409` on mismatch), secure `POST` agent download (live keys blocked in GET URLs), live heartbeats (`POST /api/v1/brokers/heartbeat`), `GET /api/v1/brokers/connections/{id}/reconcile`, and strict status badges (**`Bridge Active`** shown only when a valid heartbeat `< 60s` old exists). Sample CSVs are provided in [`sample_data/`](sample_data/).
+- **Canonical Execution Ledger & Idempotent Lifecycle (`backend/app/services/mt5_ledger_service.py`)**: Persists raw broker deals in `broker_deals` with DB-level unique constraints (`uq_broker_deal_identity`, `uq_account_tx_account_dedup`, `uq_trades_account_dedup`, `uq_trade_exec_user_ext`), handles open/scaling/partial-close/full-close/`OUT_BY`/`INOUT` reversal splitting, upgrades legacy `v2.0` rows in place without duplicating trades or overwriting user notes/strategies/tags, and imports cash flows into `account_transactions`.
+- **Consistent Timezone & Multi-Currency Analytics**: Unified `ZoneInfo` local-day/close-date bucketing across Calendar, Daily Journal, Dashboard, and Reports, plus explicit `REFERENCE_FX_RATES_TO_USD` multi-currency portfolio aggregation (`mixed_currencies`, `fx_rates_source`).
+- **Email Delivery & Auth Session Security (`backend/app/services/email_service.py`)**: STARTTLS/SSL SMTP delivery for verification, password reset, and password-changed notices with honest `sent` / `unconfigured` / `failed` statuses, stale token invalidation, `POST /change-password`, and full refresh-token revocation on password reset/change.
 - **Stripe Billing & Entitlements** (`backend/app/services/stripe_service.py`): Test/live Checkout & Customer Portal REST integration, HMAC-SHA256 verified idempotent webhooks (`stripe_webhook_events`), and server-side plan limits. Real payments remain disabled until Stripe keys are configured.
 - **Collaboration & Mentor Sharing** (`/sharing`, `backend/app/api/v1/sharing.py`): 256-bit invitation tokens stored only as SHA-256 hashes, scoped read-only views (`account`, `trades`, `journal`, `full_readonly`), and immediate access revocation.
-- **Alembic-Managed Production Schema**: Automatic `create_all()` is disabled on production PostgreSQL; all schema changes flow through idempotent Alembic migrations (head: `c91a4f7e2b31`). Neon infrastructure policy is declared in [`neon.ts`](neon.ts).
+- **Alembic-Managed Production Schema**: Automatic `create_all()` is disabled on production PostgreSQL; all schema changes flow through idempotent Alembic migrations (head: `d42b8e1f9a04`). Neon infrastructure policy is declared in [`neon.ts`](neon.ts).
 
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the System Architecture Diagram, ER Diagram, Metric Definitions, and Feature Completion Matrix.
