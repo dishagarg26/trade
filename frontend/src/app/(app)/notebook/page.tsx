@@ -225,7 +225,7 @@ export default function NotebookPage() {
                 const tpl = templates.find((t: any) => t.id === e.target.value);
                 if (tpl) createNoteMut.mutate(tpl);
               }}
-              className="h-8 text-xs w-[170px]"
+              className="h-8 py-0 px-2.5 text-xs w-[170px] rounded-lg"
             >
               <option value="">From Template…</option>
               {templates.map((t: any) => (
@@ -239,9 +239,9 @@ export default function NotebookPage() {
         </div>
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 min-h-[620px]">
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 min-h-[620px] items-start">
         {/* Nested Folders */}
-        <Card className="lg:col-span-2 p-3 space-y-3">
+        <Card className="lg:col-span-2 min-w-0 p-3 space-y-3">
           <div className="text-[11px] font-semibold text-muted uppercase">Folders</div>
           <div className="space-y-1 text-xs">
             <button
@@ -304,7 +304,7 @@ export default function NotebookPage() {
         </Card>
 
         {/* Note list */}
-        <Card className="lg:col-span-3 p-3 space-y-2">
+        <Card className="lg:col-span-3 min-w-0 p-3 space-y-2">
           <div className="relative">
             <Search className="h-3.5 w-3.5 absolute left-2.5 top-2.5 text-muted" />
             <Input placeholder="Search notes…" value={search} onChange={(e) => setSearch(e.target.value)} className="pl-8 h-8 text-xs" />
@@ -344,7 +344,7 @@ export default function NotebookPage() {
         </Card>
 
         {/* Editor */}
-        <Card className="lg:col-span-7 flex flex-col">
+        <Card className="lg:col-span-7 min-w-0 flex flex-col">
           {!activeNote ? (
             <div className="flex-1 flex flex-col items-center justify-center text-muted text-xs p-8">
               <FileText className="h-8 w-8 mb-2 opacity-40" />

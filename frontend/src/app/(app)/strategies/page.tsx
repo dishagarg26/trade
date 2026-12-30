@@ -83,7 +83,7 @@ export default function StrategiesPage() {
           <h1 className="text-xl font-bold tracking-tight">Strategies &amp; Playbooks</h1>
           <p className="text-xs text-muted">Define repeatable rules, compare edge metrics, and audit historical violations.</p>
         </div>
-        <Button size="sm" onClick={() => setOpen(true)}>
+        <Button size="sm" className="whitespace-nowrap shrink-0" onClick={() => setOpen(true)}>
           <Plus className="h-3.5 w-3.5" /> New Playbook
         </Button>
       </div>

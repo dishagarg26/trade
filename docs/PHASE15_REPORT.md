@@ -1,73 +1,50 @@
-# Phase 15 — Advanced Trading Journal, Progress Tracker & Trader Development System
+# Phase 15 — Complete Pre-Production Audit & Release Report
 
 **Branch:** `feat/advanced-trading-journal` (branched from `main` at `019a63d`)  
-**Status:** Ready for Preview Review & Approval (**NOT merged into `main`**; production database untouched)  
-**Alembic Revision:** `a75e1c4d3f20` (revises `f64d0a3b2c19`)
+**Status:** All audit checks PASSED — **HOLD merge & production migration until explicit approval**  
+**Alembic Revision:** `a75e1c4d3f20` (revises `f64d0a3b2c19`, additive & idempotent)
 
 ---
 
-## 1. Modules Implemented
+## 1. Infrastructure & Environment Isolation
 
-| # | Module | Backend Endpoints | Frontend Routes / Upgrades |
-|---|--------|-------------------|----------------------------|
-| 1 | **Progress Tracker** | `GET/POST/PATCH/DELETE /api/v1/progress/habits`, `POST /api/v1/progress/habits/{id}/toggle`, `GET /api/v1/progress/tracker` | `/progress` (Tracker tab: daily/weekly/monthly toggle, custom habits CRUD, weighted discipline score, streaks, 35-day heatmap calendar) |
-| 2 | **Start My Day** | `PUT /api/v1/routines/daily/{YYYY-MM-DD}/start` | `/routines` (Start My Day tab: outlook, watchlist chips, trading plan, personal risk limits, 1–10 emotional readiness, mood chips, editable checklist) |
-| 3 | **Daily Report Cards** | `GET /api/v1/routines/daily/{YYYY-MM-DD}`, `PUT /api/v1/routines/daily/{YYYY-MM-DD}/report-card`, `GET/POST/PUT /api/v1/routines/templates` | `/routines` (Daily Report Card tab: auto-populated real net/gross P&L, trades W/L, win rate, commissions & fees, duration, rule adherence %, risk breach alerts, best/worst trade links, versioned templates) |
-| 4 | **Advanced Notebook** | `GET/POST/DELETE /api/v1/notebook/folders`, `GET/POST/PATCH/DELETE /api/v1/notebook/notes`, `POST /api/v1/notebook/notes/{id}/duplicate` | `/notebook` (nested folder tree with `parent_id`, favorites star/filter, tag chips/filter, duplication, versioned template starter, linked trade ID, 1.5s debounced autosave, safe `react-markdown` + `remark-gfm` rendering) |
-| 5 | **End-of-Day Review** | `PUT /api/v1/routines/daily/{YYYY-MM-DD}/eod` | `/routines` (End-of-Day Review tab: planned vs actual, mistake & emotion chips, playbook adherence notes, 1–5 self-assessment stars, next-session prep) |
-| 6 | **Advanced Playbooks** | `GET /api/v1/strategies/comparison` | `/strategies` (Setup Performance & Adherence Comparison bar chart + summary table alongside rule checklists & equity curves) |
-| 7 | **Unified Trading Calendar** | `GET /api/v1/calendar` (enriched) | `/calendar` (habit count `X/Y`, `S`/`R`/`E` ritual completion pills, `D##` discipline score badge, clicks open `/routines?date=YYYY-MM-DD`) |
-| 8 | **Progress Analytics** | `GET /api/v1/progress/analytics` | `/progress` (Analytics tab: discipline & habit trend line, mistake frequency bar chart, rule adherence vs profitability buckets, weekly/monthly summaries, timezone & `account_id` filters) |
+| Environment | URL / Branch | Database | Cache | Status |
+|-------------|--------------|----------|-------|--------|
+| **Preview (PG 18)** | `https://edgeledger-pv8pdke8u-disha3.vercel.app` (`dpl_56412VzirJfVwpwvEZFnDEwPHQiV`) | Neon `br-royal-butterfly-bni54wg8` (`postgresql`, `a75e1c4d3f20`) | Redis Cloud (`redis`, prefix `el:preview:feat-advanced-trading-journal:`) | **VERIFIED** |
+| **Production** | `https://edgeledger-ruby.vercel.app` (`019a63d`) | Neon `br-old-night-bn0o9f9n` (`f64d0a3b2c19`) | Redis Cloud (`el:production:`) | **UNTOUCHED** |
+
+- Zero Neon branches deleted; all backup branches and snapshots preserved intact.
+- Preview `DATABASE_URL` and `DATABASE_URL_UNPOOLED` are scoped strictly to `target: ["preview"]` and `gitBranch: "feat/advanced-trading-journal"` as `sensitive` (encrypted & hidden).
 
 ---
 
-## 2. Database Schema & Migration (`a75e1c4d3f20`)
+## 2. All 10 Pre-Production Audit Checks
 
-Additive and idempotent — **zero destructive edits** to existing tables or MT5 reconciliation data:
-- Added `journal_templates.version` (`INTEGER DEFAULT 1`) and `journal_templates.parent_template_id` (`VARCHAR(36)` nullable)
-- Added `journal_entries.is_favorite` (`BOOLEAN DEFAULT false`)
-- Created `trading_habits` (`ix_trading_habits_user_id`)
-- Created `habit_logs` (`uq_habit_log_date`, `ix_habit_logs_user_date`)
-- Created `daily_routines` (`uq_daily_routine_date`, FKs to `journal_templates` and `trades` with `ON DELETE SET NULL`)
-
-### Verification Results
-- **Backend pytest suite:** `73 passed, 1 warning` (all 72 prior tests + `backend/tests/test_phase15_journal.py`)
-- **Frontend typecheck & build:** `tsc --noEmit` PASS, `next build` PASS (**33 / 33 routes**, including `/progress` and `/routines`)
-- **SQLite Alembic rehearsal:** `upgrade head` (`a75e1c4d3f20`) → `downgrade -1` (`f64d0a3b2c19`) → `upgrade head` (`a75e1c4d3f20`) PASS
-- **Neon PostgreSQL 18 Preview rehearsal (`br-royal-butterfly-bni54wg8`):**
-  - Applied `a75e1c4d3f20` cleanly in a single transaction
-  - Existing records preserved: `1,009 trades`, `2 journal_entries`, `3 journal_templates`
-  - New tables live: `trading_habits`, `habit_logs`, `daily_routines`
-- **Production Database (`br-old-night-bn0o9f9n`):** Verified **untouched** at `f64d0a3b2c19`
-- **MT5 Sync & Phase 13 Reconciliation:** Zero files modified
+| # | Check | Result | Evidence |
+|---|-------|--------|----------|
+| 1 | Isolated PostgreSQL preview + Redis | **PASS** | `/health` returned `database: "postgresql"`, `cache: "redis"`, `cache_prefix: "el:preview:feat-advanced-trading-journal:"`. |
+| 2 | Authenticated desktop (`1440×900`) & mobile (`390×844`) browser audit | **PASS** | All 8 Phase 15 modules exercised end-to-end; `0` JS console errors; `0` failed `/api/*` requests; `0` horizontal page overflow on `390px` mobile. |
+| 3 | Persistence after hard reload & cold start | **PASS** | Habits, Start My Day, Report Card, EOD Review, nested folders, and favorites persisted in Neon PG 18 after full browser reload + verified across fresh SQLAlchemy sessions. |
+| 4 | Report-card P&L reconciliation (partial closes, commissions, swaps, timezone) | **PASS** | Per-trade reconciliation handles **both** MT5 canonical (`gross - abs(comm) - abs(fee) + swap`) and manual/CSV partial closes (`gross - (comm + fee + swap) * closed_ratio`). Verified `Asia/Kolkata` UTC+05:30 day shift and live preview `+$55.00` net (`+$60.00` gross, `$5.00` costs, `pnl_reconciled: true`, `diff: 0.0`). |
+| 5 | Habit frequency, streaks, discipline scoring, weekly/monthly aggregation | **PASS** | Fixed `_compute_streak` for `weekdays` (skips Sat/Sun) and `weekly` (ISO weeks, extending load window to ISO week end); added `period_completion_pct`; unified weighted discipline formula (`50/20/15/15`); made `habit_consistency_pct` frequency-aware. |
+| 6 | Notebook autosave, nested folders, circular prevention, versioning, linked trades | **PASS** | Added `PATCH /api/v1/notebook/folders/{id}` + recursive cycle check (`A→A` and `A→B→C→A` return HTTP `400`); fixed autosave refetch clobber race by hydrating only on `activeId` change; verified template `v1→v2` snapshots, favorites, duplication, and trade links. |
+| 7 | Cross-user isolation & mentor-sharing permissions | **PASS** | Mentors can read ONLY accepted scoped resources (`account`/`trades`/`journal`); cross-scope returns `403`; mutating owner Phase 15 resources returns `404`; revocation immediately returns `403`. |
+| 8 | Individual regression tests for all 8 modules | **PASS** | `82 passed, 1 warning` in `pytest -q` (10 dedicated tests in `backend/tests/test_phase15_journal.py` covering Modules 1–8 + mentor sharing + cold-start persistence). |
+| 9 | Existing MT5 functionality & `$0.00` balance drift | **PASS** | Zero MT5/Phase 13 files modified; read-only check on production Neon `br-old-night-bn0o9f9n` confirmed `alembic = f64d0a3b2c19`, `users = 2`, `accounts = 3`, `trades = 1,203`, `broker_deals = 2,357`, `account_transactions = 76`, `journal_entries = 4`, `strategies = 6`, and **`balance_drift = 0.0000` ($0.00)**. |
+| 10 | UI, contrast & polish fixes | **PASS** | Added light-mode-safe `dark:` text variants on `/routines` and `/progress`; removed `border-border/40` on `/calendar`; fixed `Select` height/padding alignment & `min-w-0` grid children on `/notebook`; fixed `+ New Playbook` wrapping on mobile `/strategies`; added `pb-20` on `/routines` so toasts never cover action buttons. |
 
 ---
 
-## 3. Security & Data Isolation
+## 3. Rollback Plan
 
-- Every Phase 15 endpoint is gated by `get_current_user` and scoped strictly by `user_id`.
-- Cross-user links rejected with HTTP `404` on:
-  - Habit update/toggle/delete
-  - Report-card `best_trade_id`, `worst_trade_id`, `report_template_id`
-  - Notebook `parent_id`, `folder_id`, `trade_id`, `strategy_id`, `account_id`, `template_id`, and note duplicate/update/delete
-- Rich-text Markdown is rendered exclusively through `react-markdown` + `remark-gfm` (zero `dangerouslySetInnerHTML` XSS exposure).
-- Note: Private file attachments in production continue to honor existing Vercel Blob / S3 permanent-storage checks; unconfigured external services remain honestly labeled.
-
----
-
-## 4. Rollback Plan
-
-If needed after an approved production release:
-1. Roll back application deployment in Vercel to `019a63d`.
+1. Revert Vercel production deployment to `019a63d`.
 2. Run `alembic downgrade f64d0a3b2c19` (cleanly drops `daily_routines`, `habit_logs`, `trading_habits`, `journal_entries.is_favorite`, `journal_templates.parent_template_id`, `journal_templates.version`).
-3. No existing trading, broker, journal, or strategy records are altered during downgrade.
+3. Zero existing trades, broker deals, strategies, or journal entries are affected.
 
 ---
 
-## 5. Production Merge Checklist (Awaiting Approval)
+## 4. Note on Minor Observations
 
-1. Confirm Vercel preview build for `feat/advanced-trading-journal` is `READY` and visually inspect `/progress`, `/routines`, `/calendar`, `/notebook`, and `/strategies`.
-2. Upon explicit user approval:
-   - Apply Alembic revision `a75e1c4d3f20` to production Neon `br-old-night-bn0o9f9n`.
-   - Merge `feat/advanced-trading-journal` into `main` and push.
-   - Verify production deployment `READY`, `/health`, and unchanged reconciliation (`balance_drift = 0.0000`).
+- `/login` redirects users with `onboarding_completed = false` (such as API-created accounts that skipped `/onboarding`) to `/onboarding`; users who completed onboarding redirect straight to `/dashboard`.
+- External integrations not configured in preview (`llm_configured: false`, permanent object storage) remain honestly labeled.
+- **Ready for Production Release Approval:** Upon your explicit approval, I will apply `a75e1c4d3f20` to production Neon `br-old-night-bn0o9f9n`, merge `feat/advanced-trading-journal` into `main`, deploy, and verify production health and `$0.00` balance drift.
