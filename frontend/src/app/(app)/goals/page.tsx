@@ -6,6 +6,7 @@ import { Plus, Trash2, Trophy, ShieldAlert } from "lucide-react";
 import { apiFetch } from "@/lib/api";
 import { useAppStore } from "@/lib/store";
 import { Badge, Button, Card, CardContent, CardHeader, CardTitle, Input, Label, Modal, Select } from "@/components/ui/primitives";
+import { TradeTargetPlanner } from "@/components/targets/TradeTargetPlanner";
 import { cn, formatCurrency, pnlClass } from "@/lib/utils";
 
 export default function GoalsPage() {
@@ -57,6 +58,9 @@ export default function GoalsPage() {
           <Button size="sm" onClick={() => setChOpen(true)}><Trophy className="h-3.5 w-3.5" /> New Challenge</Button>
         </div>
       </div>
+
+      {/* Trade Target & Progress Planner */}
+      <TradeTargetPlanner />
 
       {/* Challenges */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
