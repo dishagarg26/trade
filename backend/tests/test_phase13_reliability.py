@@ -401,3 +401,104 @@ def test_item10_full_v2_to_v3_1_reconciliation_zero_drift_preserves_notes():
     assert rec["reconciliation_status"] == "verified"
     assert abs(rec["balance_drift"]) < 0.01
     assert abs(rec["pnl_drift"]) < 0.01
+
+
+def test_safety_check2_initial_and_subsequent_deposits_accounting():
+    """Verify both full history (initial + subsequent deposits) and subsequent-only deposits."""
+    # Case A: Opening deposit (500) + trade + subsequent deposit (200) -> 700 (no double-count)
+    h1, aid1, _ = _register_and_account("p13.dep.full@example.com", init_bal=500.0)
+    cid1, bkey1 = _create_mt5_conn(h1, aid1, login="72000001")
+    r1 = client.post("/api/v1/brokers/ingest", headers={"X-Bridge-Key": bkey1}, json={
+        "source": "mt5_python_agent",
+        "agent_version": "3.1.0",
+        "account_metrics": {"login": "72000001", "server": "VantageMarkets-Live 15", "balance": 700.0, "equity": 700.0, "currency": "USD"},
+        "deals": [
+            {"broker_deal_id": "100", "deal_type": 2, "entry_type": 0, "executed_at": "2026-09-07T11:12:00Z", "profit": "500.0"},
+            {"broker_deal_id": "101", "position_id": "P1", "symbol": "EURUSD", "deal_type": 0, "entry_type": 0, "executed_at": "2026-09-07T11:13:00Z", "price": "1.1000", "volume": "0.1"},
+            {"broker_deal_id": "102", "position_id": "P1", "symbol": "EURUSD", "deal_type": 1, "entry_type": 1, "executed_at": "2026-09-07T11:14:00Z", "price": "1.1000", "volume": "0.1", "profit": "0.0"},
+            {"broker_deal_id": "103", "deal_type": 2, "entry_type": 0, "executed_at": "2026-09-10T10:00:00Z", "profit": "200.0"},
+        ],
+    })
+    assert r1.status_code == 200 and r1.json()["ok"] is True
+    rec1 = client.get(f"/api/v1/brokers/connections/{cid1}/reconcile", headers=h1).json()
+    assert rec1["effective_initial_balance"] == 0.0
+    assert rec1["initial_balance_double_count_prevented"] is True
+    assert abs(rec1["recorded_account_balance"] - 700.0) < 0.01
+    assert rec1["is_reconciled"] is True
+
+    # Case B: Opening capital (500) configured manually, trade precedes ONLY subsequent deposit (200) -> 700
+    h2, aid2, _ = _register_and_account("p13.dep.sub@example.com", init_bal=500.0)
+    cid2, bkey2 = _create_mt5_conn(h2, aid2, login="72000002")
+    r2 = client.post("/api/v1/brokers/ingest", headers={"X-Bridge-Key": bkey2}, json={
+        "source": "mt5_python_agent",
+        "agent_version": "3.1.0",
+        "account_metrics": {"login": "72000002", "server": "VantageMarkets-Live 15", "balance": 700.0, "equity": 700.0, "currency": "USD"},
+        "deals": [
+            {"broker_deal_id": "201", "position_id": "P2", "symbol": "EURUSD", "deal_type": 0, "entry_type": 0, "executed_at": "2026-09-07T11:13:00Z", "price": "1.1000", "volume": "0.1"},
+            {"broker_deal_id": "202", "position_id": "P2", "symbol": "EURUSD", "deal_type": 1, "entry_type": 1, "executed_at": "2026-09-07T11:14:00Z", "price": "1.1000", "volume": "0.1", "profit": "0.0"},
+            {"broker_deal_id": "203", "deal_type": 2, "entry_type": 0, "executed_at": "2026-09-10T10:00:00Z", "profit": "200.0"},
+        ],
+    })
+    assert r2.status_code == 200 and r2.json()["ok"] is True
+    rec2 = client.get(f"/api/v1/brokers/connections/{cid2}/reconcile", headers=h2).json()
+    assert rec2["effective_initial_balance"] == 500.0
+    assert rec2["initial_balance_double_count_prevented"] is False
+    assert abs(rec2["recorded_account_balance"] - 700.0) < 0.01
+    assert rec2["is_reconciled"] is True
+
+
+def test_safety_check4_interrupted_sync_resumes_without_missing_deals():
+    """Simulate batch 1 committing deals, batch 2 failing while a new deal arrives, then resuming from committed cursor."""
+    h, aid, _ = _register_and_account("p13.resume@example.com", init_bal=0.0)
+    cid, bkey = _create_mt5_conn(h, aid, login="72000004")
+
+    # Batch 1 commits deposit (1) + opening trade (2)
+    b1 = client.post("/api/v1/brokers/ingest", headers={"X-Bridge-Key": bkey}, json={
+        "source": "mt5_python_agent", "agent_version": "3.1.0",
+        "sync_run_id": "run-int", "batch_index": 1, "batch_total": 2, "is_final_batch": False,
+        "account_metrics": {"login": "72000004", "server": "VantageMarkets-Live 15", "balance": 1000.0},
+        "deals": [
+            {"broker_deal_id": "1", "deal_type": 2, "entry_type": 0, "executed_at": "2026-12-01T10:00:00Z", "profit": "1000.0"},
+            {"broker_deal_id": "2", "position_id": "PR1", "symbol": "EURUSD", "deal_type": 0, "entry_type": 0, "executed_at": "2026-12-01T10:05:00Z", "price": "1.1000", "volume": "0.1"},
+        ],
+    })
+    assert b1.status_code == 200 and b1.json()["ok"] is True
+    assert b1.json()["last_committed_deal_id"] == "2"
+
+    # Batch 2 fails mid-sync -> cursor stays at deal 2, last_sync_at NOT updated
+    bf = client.post("/api/v1/brokers/ingest", headers={"X-Bridge-Key": bkey}, json={
+        "source": "mt5_python_agent", "agent_version": "3.1.0",
+        "sync_run_id": "run-int", "batch_index": 2, "batch_total": 2, "is_final_batch": True,
+        "had_batch_failures": True,
+        "account_metrics": {"login": "72000004", "server": "VantageMarkets-Live 15", "balance": 1000.0},
+        "deals": [],
+    })
+    assert bf.status_code == 200 and bf.json()["ok"] is False
+    assert client.get(f"/api/v1/brokers/connections/{cid}/realtime", headers=h).json()["last_sync_at"] is None
+
+    # Resume queries heartbeat cursor (deal 2 @ 10:05:00Z), re-sends overlap deal 2 + missed deal 3 + newly arrived deal 4
+    hb = client.post("/api/v1/brokers/heartbeat", headers={"X-Bridge-Key": bkey}, json={
+        "source": "mt5_python_agent", "agent_version": "3.1.0",
+        "account_metrics": {"login": "72000004", "server": "VantageMarkets-Live 15", "balance": 1045.0},
+    }).json()
+    assert hb["last_committed_deal_id"] == "2"
+    assert hb["last_committed_deal_at"].startswith("2026-12-01T10:05:00")
+
+    b_res = client.post("/api/v1/brokers/ingest", headers={"X-Bridge-Key": bkey}, json={
+        "source": "mt5_python_agent", "agent_version": "3.1.0",
+        "sync_run_id": "run-resume", "batch_index": 1, "batch_total": 1, "is_final_batch": True,
+        "account_metrics": {"login": "72000004", "server": "VantageMarkets-Live 15", "balance": 1045.0},
+        "deals": [
+            {"broker_deal_id": "2", "position_id": "PR1", "symbol": "EURUSD", "deal_type": 0, "entry_type": 0, "executed_at": "2026-12-01T10:05:00Z", "price": "1.1000", "volume": "0.1"},
+            {"broker_deal_id": "3", "position_id": "PR1", "symbol": "EURUSD", "deal_type": 1, "entry_type": 1, "executed_at": "2026-12-01T10:10:00Z", "price": "1.1050", "volume": "0.1", "profit": "50.0"},
+            {"broker_deal_id": "4", "deal_type": 2, "entry_type": 0, "executed_at": "2026-12-01T10:11:00Z", "profit": "-5.0"},
+        ],
+    })
+    assert b_res.status_code == 200 and b_res.json()["ok"] is True
+    assert b_res.json()["deals_skipped"] == 1
+    assert b_res.json()["deals_inserted"] == 2
+    assert b_res.json()["last_committed_deal_id"] == "4"
+    rec = client.get(f"/api/v1/brokers/connections/{cid}/reconcile", headers=h).json()
+    assert rec["broker_deals_count"] == 4
+    assert rec["is_reconciled"] is True
+    assert abs(rec["balance_drift"]) < 0.01

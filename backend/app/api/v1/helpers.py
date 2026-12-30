@@ -70,22 +70,43 @@ def invalidate_user_cache(user_id: str) -> None:
 def effective_initial_balance(db: Session, account: TradingAccount) -> Decimal:
     """Return initial balance baseline without double-counting imported canonical broker deposits.
 
-    When canonical broker cash-flow deals (e.g. `source='mt5_deal'`, `tx_type='deposit'`)
-    are present on the account, the broker deposit history itself already supplies the
-    starting capital; returning 0 prevents double-counting without mutating the user's
-    stored `initial_balance`.
+    Handles both initial deposits AND subsequent deposits accurately:
+    - If canonical broker cash-flow deposit deals exist AND the earliest canonical deposit
+      is on/before the earliest canonical trading deal (or no trading deals exist yet),
+      the broker deposit history already includes the opening deposit -> return 0 (without
+      mutating stored `account.initial_balance`).
+    - If canonical deposit deals exist ONLY strictly after the earliest trading deal
+      (subsequent mid-history deposits without the opening deposit), keep `account.initial_balance`
+      so opening capital is never lost.
     """
-    has_canonical_deposit = (
-        db.query(AccountTransaction.id)
+    from sqlalchemy import func
+
+    first_canon_deposit_at = (
+        db.query(func.min(AccountTransaction.occurred_at))
         .filter(
             AccountTransaction.account_id == account.id,
             AccountTransaction.tx_type == "deposit",
             AccountTransaction.source.like("%_deal"),
         )
-        .first()
-        is not None
+        .scalar()
     )
-    if has_canonical_deposit:
+    if first_canon_deposit_at is None:
+        return to_decimal(account.initial_balance)
+
+    first_trade_deal_at = (
+        db.query(func.min(BrokerDeal.executed_at))
+        .filter(
+            BrokerDeal.account_id == account.id,
+            BrokerDeal.is_cash_flow.is_(False),
+        )
+        .scalar()
+    )
+    if first_trade_deal_at is None:
+        return Decimal("0")
+
+    dep_utc = first_canon_deposit_at if first_canon_deposit_at.tzinfo else first_canon_deposit_at.replace(tzinfo=timezone.utc)
+    trd_utc = first_trade_deal_at if first_trade_deal_at.tzinfo else first_trade_deal_at.replace(tzinfo=timezone.utc)
+    if dep_utc <= trd_utc:
         return Decimal("0")
     return to_decimal(account.initial_balance)
 
