@@ -237,22 +237,28 @@ export default function BrokersPage() {
 
   return (
     <div className="space-y-5">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-        <div>
-          <h1 className="text-xl font-bold tracking-tight">Broker Integrations</h1>
-          <p className="text-xs text-muted">Real-time read-only sync via Broker APIs, MT4/MT5 Bridge Agent, MQL EA, or Statement Upload.</p>
-        </div>
-        <div className="flex items-center gap-3 flex-wrap">
-          <div className="flex items-center gap-1.5 text-xs">
-            <Radio className={`h-3.5 w-3.5 ${autoSyncSec ? "text-profit animate-pulse" : "text-muted"}`} />
-            <Select value={String(autoSyncSec)} onChange={(e) => setAutoSyncSec(Number(e.target.value))} className="h-8 w-36 text-xs">
-              <option value="0">Auto-Sync: Off</option>
-              <option value="30">Auto-Sync: 30s</option>
-              <option value="60">Auto-Sync: 60s</option>
-              <option value="300">Auto-Sync: 5m</option>
-            </Select>
+      {/* Vibrant Hero Banner */}
+      <div className="relative overflow-hidden rounded-2xl border border-indigo-400/25 bg-gradient-to-r from-indigo-500/12 via-cyan-500/10 to-emerald-500/12 p-4 sm:p-5 glass-surface">
+        <div className="absolute -right-10 -top-10 h-36 w-36 rounded-full bg-emerald-400/15 blur-3xl pointer-events-none" />
+        <div className="relative flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div>
+            <h1 className="text-xl font-extrabold tracking-tight">
+              <span className="text-gradient">Broker Integrations</span>
+            </h1>
+            <p className="text-xs text-muted mt-0.5">Real-time read-only sync via Broker APIs, MT4/MT5 Bridge Agent, MQL EA, or Statement Upload.</p>
           </div>
-          <Link href="/import" className="text-xs text-accent hover:underline">Open CSV Importer →</Link>
+          <div className="flex items-center gap-3 flex-wrap">
+            <div className="flex items-center gap-1.5 text-xs">
+              <Radio className={`h-3.5 w-3.5 ${autoSyncSec ? "text-profit animate-pulse" : "text-muted"}`} />
+              <Select value={String(autoSyncSec)} onChange={(e) => setAutoSyncSec(Number(e.target.value))} className="h-8 w-36 text-xs">
+                <option value="0">Auto-Sync: Off</option>
+                <option value="30">Auto-Sync: 30s</option>
+                <option value="60">Auto-Sync: 60s</option>
+                <option value="300">Auto-Sync: 5m</option>
+              </Select>
+            </div>
+            <Link href="/import" className="text-xs font-medium text-cyan-600 dark:text-cyan-300 hover:underline">Open CSV Importer →</Link>
+          </div>
         </div>
       </div>
 
@@ -339,12 +345,22 @@ export default function BrokersPage() {
 
       {/* Catalog */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-        {catalog.map((b: any) => (
-          <Card key={b.code} className="p-4 flex flex-col justify-between gap-3">
-            <div className="space-y-2">
+        {catalog.map((b: any) => {
+          const stripe =
+            b.code === "mt4" || b.code === "mt5"
+              ? "from-indigo-500 via-violet-500 to-cyan-400"
+              : b.code === "binance" || b.code === "bybit"
+              ? "from-amber-400 via-orange-500 to-yellow-400"
+              : b.code === "ibkr"
+              ? "from-rose-500 via-fuchsia-500 to-violet-500"
+              : "from-emerald-500 via-teal-400 to-cyan-400";
+          return (
+          <Card key={b.code} className="relative overflow-hidden p-4 flex flex-col justify-between gap-3 hover:-translate-y-0.5 transition-all">
+            <div className={`absolute top-0 left-0 right-0 h-[3px] bg-gradient-to-r ${stripe}`} />
+            <div className="space-y-2 pt-0.5">
               <div className="flex items-center justify-between">
                 <h3 className="text-sm font-bold">{b.name}</h3>
-                <Badge variant="accent">
+                <Badge variant={b.auth_type === "bridge" ? "cyan" : "violet"}>
                   {b.auth_type === "bridge" ? "Live Bridge + Cloud" : "API + CSV"}
                 </Badge>
               </div>
@@ -373,7 +389,8 @@ export default function BrokersPage() {
               <Plug className="h-3.5 w-3.5" /> Configure Adapter
             </Button>
           </Card>
-        ))}
+          );
+        })}
       </div>
 
       {/* Add Connection Modal */}

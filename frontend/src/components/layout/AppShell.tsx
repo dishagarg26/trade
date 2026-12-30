@@ -34,6 +34,7 @@ import {
   Menu,
   X,
   TrendingUp,
+  Plus,
 } from "lucide-react";
 import { useAppStore } from "@/lib/store";
 import { cn } from "@/lib/utils";
@@ -42,6 +43,9 @@ import { apiFetch } from "@/lib/api";
 const NAV_GROUPS = [
   {
     title: "TRADING JOURNAL",
+    dot: "bg-indigo-400 shadow-[0_0_8px_rgba(129,140,248,0.85)]",
+    activeBg: "bg-gradient-to-r from-indigo-500/20 via-violet-500/10 to-transparent text-indigo-500 dark:text-indigo-300 border-l-2 border-indigo-400",
+    iconActive: "text-indigo-500 dark:text-indigo-300",
     items: [
       { href: "/dashboard", label: "Dashboard", icon: LayoutDashboard },
       { href: "/trades", label: "All Trades", icon: ListOrdered },
@@ -54,6 +58,9 @@ const NAV_GROUPS = [
   },
   {
     title: "SIMULATION",
+    dot: "bg-cyan-400 shadow-[0_0_8px_rgba(34,211,238,0.85)]",
+    activeBg: "bg-gradient-to-r from-cyan-500/20 via-sky-500/10 to-transparent text-cyan-600 dark:text-cyan-300 border-l-2 border-cyan-400",
+    iconActive: "text-cyan-600 dark:text-cyan-300",
     items: [
       { href: "/live-market", label: "Live Market", icon: Activity },
       { href: "/replay", label: "Trade Replay", icon: PlayCircle },
@@ -63,6 +70,9 @@ const NAV_GROUPS = [
   },
   {
     title: "INTELLIGENCE",
+    dot: "bg-fuchsia-400 shadow-[0_0_8px_rgba(232,121,249,0.85)]",
+    activeBg: "bg-gradient-to-r from-fuchsia-500/20 via-violet-500/10 to-transparent text-fuchsia-600 dark:text-fuchsia-300 border-l-2 border-fuchsia-400",
+    iconActive: "text-fuchsia-600 dark:text-fuchsia-300",
     items: [
       { href: "/ai", label: "AI Trading Assistant", icon: Sparkles },
       { href: "/insights", label: "Performance Insights", icon: Lightbulb },
@@ -72,6 +82,9 @@ const NAV_GROUPS = [
   },
   {
     title: "MANAGEMENT",
+    dot: "bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.85)]",
+    activeBg: "bg-gradient-to-r from-emerald-500/20 via-teal-500/10 to-transparent text-emerald-600 dark:text-emerald-300 border-l-2 border-emerald-400",
+    iconActive: "text-emerald-600 dark:text-emerald-300",
     items: [
       { href: "/accounts", label: "Trading Accounts", icon: Wallet },
       { href: "/brokers", label: "Broker Integrations", icon: Plug },
@@ -114,10 +127,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-canvas">
         <div className="flex flex-col items-center gap-3">
-          <div className="h-9 w-9 rounded-xl bg-accent flex items-center justify-center text-white animate-pulse">
+          <div className="h-11 w-11 rounded-2xl bg-brand-gradient flex items-center justify-center text-white glow-accent animate-pulse">
             <TrendingUp className="h-5 w-5" />
           </div>
-          <p className="text-xs text-muted">Loading EdgeLedger workspace…</p>
+          <p className="text-xs font-medium text-gradient">Loading EdgeLedger workspace…</p>
         </div>
       </div>
     );
@@ -136,17 +149,24 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     router.replace("/login");
   };
 
+  const activeItem = NAV_GROUPS.flatMap((g) => g.items).find(
+    (i) => pathname === i.href || (i.href !== "/backtesting" && i.href !== "/dashboard" && pathname.startsWith(i.href + "/"))
+  );
+
   const sidebarContent = (
-    <div className="flex h-full flex-col">
+    <div className="flex h-full flex-col relative">
+      {/* Subtle top rainbow edge */}
+      <div className="h-[2px] w-full bg-gradient-to-r from-indigo-500 via-fuchsia-500 to-cyan-400 shrink-0" />
+
       {/* Brand */}
-      <div className="flex h-14 items-center justify-between px-3.5 border-b border-border shrink-0">
-        <Link href="/dashboard" className="flex items-center gap-2.5 min-w-0">
-          <div className="h-8 w-8 rounded-lg bg-gradient-to-br from-accent to-indigo-400 flex items-center justify-center text-white shrink-0 shadow-sm">
+      <div className="flex h-14 items-center justify-between px-3.5 border-b border-border/80 shrink-0">
+        <Link href="/dashboard" className="flex items-center gap-2.5 min-w-0 group">
+          <div className="h-8 w-8 rounded-xl bg-gradient-to-br from-indigo-500 via-violet-500 to-cyan-400 flex items-center justify-center text-white shrink-0 shadow-[0_6px_18px_-4px_rgba(99,102,241,0.65)] group-hover:scale-105 transition-transform">
             <TrendingUp className="h-4 w-4" />
           </div>
           {!sidebarCollapsed && (
             <div className="min-w-0">
-              <div className="text-sm font-bold tracking-tight text-foreground leading-none">
+              <div className="text-sm font-extrabold tracking-tight leading-none text-gradient">
                 EdgeLedger
               </div>
               <div className="text-[10px] text-muted mt-0.5 truncate">Quant Journal SaaS</div>
@@ -156,14 +176,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         <button
           onClick={toggleSidebar}
           aria-label="Toggle sidebar"
-          className="hidden lg:flex h-7 w-7 items-center justify-center rounded-md text-muted hover:text-foreground hover:bg-elevated"
+          className="hidden lg:flex h-7 w-7 items-center justify-center rounded-lg text-muted hover:text-foreground hover:bg-elevated transition-colors"
         >
           {sidebarCollapsed ? <PanelLeftOpen className="h-4 w-4" /> : <PanelLeftClose className="h-4 w-4" />}
         </button>
         <button
           onClick={() => setMobileNavOpen(false)}
           aria-label="Close navigation"
-          className="lg:hidden h-7 w-7 flex items-center justify-center rounded-md text-muted"
+          className="lg:hidden h-7 w-7 flex items-center justify-center rounded-lg text-muted"
         >
           <X className="h-4 w-4" />
         </button>
@@ -174,7 +194,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         {NAV_GROUPS.map((group) => (
           <div key={group.title}>
             {!sidebarCollapsed && (
-              <div className="px-2.5 mb-1.5 text-[10px] font-semibold tracking-wider text-muted/80 uppercase">
+              <div className="px-2.5 mb-1.5 flex items-center gap-2 text-[10px] font-bold tracking-wider text-muted/90 uppercase">
+                <span className={cn("h-1.5 w-1.5 rounded-full", group.dot)} />
                 {group.title}
               </div>
             )}
@@ -190,13 +211,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                     href={item.href}
                     title={sidebarCollapsed ? item.label : undefined}
                     className={cn(
-                      "flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-[13px] font-medium transition-colors",
+                      "flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-[13px] font-medium transition-all duration-150",
                       active
-                        ? "bg-accent/15 text-accent"
-                        : "text-muted hover:text-foreground hover:bg-elevated"
+                        ? group.activeBg
+                        : "text-muted hover:text-foreground hover:bg-elevated/80 border-l-2 border-transparent"
                     )}
                   >
-                    <Icon className="h-4 w-4 shrink-0" />
+                    <Icon className={cn("h-4 w-4 shrink-0 transition-colors", active && group.iconActive)} />
                     {!sidebarCollapsed && <span className="truncate">{item.label}</span>}
                   </Link>
                 );
@@ -207,10 +228,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       </nav>
 
       {/* User footer */}
-      <div className="border-t border-border p-3 shrink-0">
+      <div className="border-t border-border/80 p-3 shrink-0 bg-gradient-to-r from-indigo-500/[0.05] to-cyan-500/[0.05]">
         <div className="flex items-center gap-2.5">
-          <div className="h-8 w-8 rounded-full bg-accent/20 text-accent font-semibold text-xs flex items-center justify-center shrink-0">
-            {(user.full_name || user.email).slice(0, 2).toUpperCase()}
+          <div className="h-9 w-9 rounded-full p-[2px] bg-gradient-to-br from-indigo-500 via-fuchsia-500 to-cyan-400 shrink-0">
+            <div className="h-full w-full rounded-full bg-[var(--bg-surface-solid)] text-foreground font-bold text-[11px] flex items-center justify-center">
+              {(user.full_name || user.email).slice(0, 2).toUpperCase()}
+            </div>
           </div>
           {!sidebarCollapsed && (
             <div className="min-w-0 flex-1">
@@ -222,7 +245,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             <button
               onClick={handleLogout}
               title="Sign out"
-              className="p-1.5 rounded-md text-muted hover:text-loss hover:bg-elevated"
+              className="p-1.5 rounded-lg text-muted hover:text-loss hover:bg-rose-500/10 transition-colors"
             >
               <LogOut className="h-4 w-4" />
             </button>
@@ -233,12 +256,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   );
 
   return (
-    <div className="min-h-screen flex bg-canvas">
+    <div className="min-h-screen flex bg-transparent">
       {/* Desktop Sidebar */}
       <aside
         className={cn(
-          "hidden lg:block sticky top-0 h-screen border-r border-border bg-surface shrink-0 transition-all duration-200",
-          sidebarCollapsed ? "w-[64px]" : "w-[244px]"
+          "hidden lg:block sticky top-0 h-screen border-r border-border/80 glass-surface shrink-0 transition-all duration-200",
+          sidebarCollapsed ? "w-[66px]" : "w-[248px]"
         )}
       >
         {sidebarContent}
@@ -247,14 +270,16 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       {/* Mobile Drawer */}
       {mobileNavOpen && (
         <div className="fixed inset-0 z-50 lg:hidden flex">
-          <div className="w-[260px] bg-surface border-r border-border h-full shadow-2xl">{sidebarContent}</div>
-          <div className="flex-1 bg-black/50" onClick={() => setMobileNavOpen(false)} />
+          <div className="w-[262px] bg-[var(--bg-surface-solid)] border-r border-border h-full shadow-2xl">
+            {sidebarContent}
+          </div>
+          <div className="flex-1 bg-slate-950/60 backdrop-blur-sm" onClick={() => setMobileNavOpen(false)} />
         </div>
       )}
 
       {/* Main Column */}
       <div className="flex-1 flex flex-col min-w-0">
-        <header className="sticky top-0 z-30 h-14 border-b border-border bg-surface/90 backdrop-blur-md px-4 lg:px-6 flex items-center justify-between gap-3">
+        <header className="sticky top-0 z-30 h-14 border-b border-border/80 glass-surface px-4 lg:px-6 flex items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
             <button
               onClick={() => setMobileNavOpen(true)}
@@ -263,28 +288,29 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             >
               <Menu className="h-5 w-5" />
             </button>
-            <div className="text-xs text-muted truncate">
-              <span className="font-semibold text-foreground">
-                {NAV_GROUPS.flatMap((g) => g.items).find((i) => pathname === i.href || pathname.startsWith(i.href + "/"))?.label || "EdgeLedger"}
+            <div className="flex items-center gap-2 text-xs text-muted truncate">
+              <span className="font-bold text-foreground tracking-tight">
+                {activeItem?.label || "EdgeLedger"}
               </span>
-              <span className="mx-2 text-border">/</span>
-              <span className="hidden sm:inline">{user.preferences?.base_currency || "USD"} · {user.preferences?.timezone || "UTC"}</span>
+              <span className="hidden sm:inline-flex items-center rounded-full border border-indigo-400/25 bg-indigo-500/10 px-2 py-0.5 text-[10px] font-mono text-indigo-600 dark:text-indigo-300">
+                {user.preferences?.base_currency || "USD"} · {user.preferences?.timezone || "UTC"}
+              </span>
             </div>
           </div>
 
           <div className="flex items-center gap-2">
             <Link
               href="/trades"
-              className="hidden sm:inline-flex h-8 items-center gap-1.5 rounded-lg bg-accent px-3 text-xs font-medium text-white hover:bg-accent-hover transition-colors"
+              className="hidden sm:inline-flex h-8 items-center gap-1.5 rounded-xl bg-gradient-to-r from-indigo-500 via-violet-500 to-cyan-500 px-3.5 text-xs font-semibold text-white shadow-[0_6px_18px_-6px_rgba(99,102,241,0.65)] hover:brightness-110 active:scale-[0.98] transition-all"
             >
-              + Log Trade
+              <Plus className="h-3.5 w-3.5" /> Log Trade
             </Link>
             <button
               onClick={toggleTheme}
               aria-label="Toggle theme"
-              className="h-8 w-8 rounded-lg border border-border flex items-center justify-center text-muted hover:text-foreground hover:bg-elevated transition-colors"
+              className="h-8 w-8 rounded-xl border border-border bg-canvas/60 flex items-center justify-center text-amber-500 dark:text-amber-300 hover:bg-elevated hover:border-indigo-400/40 transition-all"
             >
-              {theme === "dark" ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+              {theme === "dark" ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4 text-indigo-500" />}
             </button>
           </div>
         </header>

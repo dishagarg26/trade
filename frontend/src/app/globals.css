@@ -3,27 +3,45 @@
 @tailwind utilities;
 
 :root {
-  --bg-canvas: #F5F7FB;
-  --bg-surface: #FFFFFF;
-  --bg-elevated: #EEF2F7;
-  --border-subtle: #DFE5EE;
+  --bg-canvas: #F3F6FD;
+  --bg-surface: rgba(255, 255, 255, 0.9);
+  --bg-surface-solid: #FFFFFF;
+  --bg-elevated: #EAEFFC;
+  --border-subtle: rgba(99, 102, 241, 0.14);
+  --border-strong: rgba(99, 102, 241, 0.28);
   --text-primary: #0F172A;
-  --text-muted: #64748B;
+  --text-muted: #5B6B88;
+  --aurora-1: rgba(99, 102, 241, 0.13);
+  --aurora-2: rgba(6, 182, 212, 0.12);
+  --aurora-3: rgba(168, 85, 247, 0.11);
+  --aurora-4: rgba(16, 185, 129, 0.08);
 }
 
 .dark {
-  --bg-canvas: #080C14;
-  --bg-surface: #0E1420;
-  --bg-elevated: #151E2E;
-  --border-subtle: #1F2A3E;
-  --text-primary: #E8EEF7;
-  --text-muted: #8494AB;
+  --bg-canvas: #060914;
+  --bg-surface: rgba(13, 19, 36, 0.82);
+  --bg-surface-solid: #0D1324;
+  --bg-elevated: #151F38;
+  --border-subtle: rgba(129, 140, 248, 0.14);
+  --border-strong: rgba(129, 140, 248, 0.3);
+  --text-primary: #EEF2FF;
+  --text-muted: #8E9FBF;
+  --aurora-1: rgba(99, 102, 241, 0.22);
+  --aurora-2: rgba(6, 182, 212, 0.16);
+  --aurora-3: rgba(168, 85, 247, 0.17);
+  --aurora-4: rgba(16, 185, 129, 0.1);
 }
 
 @layer base {
   html,
   body {
     background-color: var(--bg-canvas);
+    background-image:
+      radial-gradient(at 8% 4%, var(--aurora-1) 0px, transparent 48%),
+      radial-gradient(at 92% 8%, var(--aurora-2) 0px, transparent 45%),
+      radial-gradient(at 82% 88%, var(--aurora-3) 0px, transparent 46%),
+      radial-gradient(at 15% 92%, var(--aurora-4) 0px, transparent 42%);
+    background-attachment: fixed;
     color: var(--text-primary);
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
     -webkit-font-smoothing: antialiased;
@@ -38,7 +56,73 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Custom sleek scrollbars */
+/* Creative gradient & glass utility tokens */
+.text-gradient {
+  background: linear-gradient(120deg, #6366F1 0%, #A855F7 48%, #06B6D4 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.bg-brand-gradient {
+  background: linear-gradient(135deg, #6366F1 0%, #8B5CF6 52%, #06B6D4 100%);
+}
+
+.bg-grid-pattern {
+  background-image:
+    linear-gradient(to right, rgba(129, 140, 248, 0.08) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(129, 140, 248, 0.08) 1px, transparent 1px);
+  background-size: 28px 28px;
+}
+
+.glass-surface {
+  background: var(--bg-surface);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+
+.glow-accent {
+  box-shadow: 0 8px 28px -8px rgba(99, 102, 241, 0.45);
+}
+
+.card-aurora {
+  background: var(--bg-surface);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  box-shadow:
+    0 1px 0 0 rgba(255, 255, 255, 0.06) inset,
+    0 10px 30px -18px rgba(15, 23, 42, 0.45);
+  transition: transform 180ms ease, border-color 180ms ease, box-shadow 180ms ease;
+}
+
+.card-aurora:hover {
+  border-color: var(--border-strong);
+  box-shadow:
+    0 1px 0 0 rgba(255, 255, 255, 0.1) inset,
+    0 14px 36px -18px rgba(99, 102, 241, 0.35);
+}
+
+@keyframes floatSlow {
+  0%, 100% { transform: translateY(0px) scale(1); }
+  50% { transform: translateY(-14px) scale(1.04); }
+}
+
+@keyframes gradientPan {
+  0% { background-position: 0% 50%; }
+  50% { background-position: 100% 50%; }
+  100% { background-position: 0% 50%; }
+}
+
+.animate-float-slow {
+  animation: floatSlow 9s ease-in-out infinite;
+}
+
+.animate-gradient-pan {
+  background-size: 200% 200%;
+  animation: gradientPan 8s ease infinite;
+}
+
+/* Sleek gradient scrollbars */
 ::-webkit-scrollbar {
   width: 7px;
   height: 7px;
@@ -47,11 +131,11 @@
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: rgba(100, 116, 139, 0.35);
+  background: linear-gradient(180deg, rgba(99, 102, 241, 0.45), rgba(6, 182, 212, 0.45));
   border-radius: 999px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(100, 116, 139, 0.55);
+  background: linear-gradient(180deg, rgba(99, 102, 241, 0.72), rgba(6, 182, 212, 0.72));
 }
 
 /* Markdown prose polish for AI Assistant & Notebook */

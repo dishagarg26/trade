@@ -41,14 +41,15 @@ export default function LoginPage() {
   };
 
   return (
-    <Card className="p-6 sm:p-7">
+    <Card className="relative overflow-hidden p-6 sm:p-7">
+      <div className="absolute top-0 left-0 right-0 h-1 bg-gradient-to-r from-indigo-500 via-fuchsia-500 to-cyan-400" />
       <div className="flex lg:hidden items-center gap-2 mb-5">
-        <div className="h-8 w-8 rounded-lg bg-accent flex items-center justify-center text-white">
+        <div className="h-9 w-9 rounded-xl bg-gradient-to-br from-indigo-500 via-violet-500 to-cyan-400 flex items-center justify-center text-white shadow-[0_6px_18px_-4px_rgba(99,102,241,0.6)]">
           <TrendingUp className="h-4 w-4" />
         </div>
-        <span className="font-bold text-base">EdgeLedger</span>
+        <span className="font-extrabold text-base text-gradient">EdgeLedger</span>
       </div>
-      <h2 className="text-xl font-bold tracking-tight">Sign in to EdgeLedger</h2>
+      <h2 className="text-xl font-extrabold tracking-tight">Sign in to <span className="text-gradient">EdgeLedger</span></h2>
       <p className="text-xs text-muted mt-1">Access your trading journal, playbooks, and analytics.</p>
 
       <form onSubmit={onSubmit} className="mt-5 space-y-4">
