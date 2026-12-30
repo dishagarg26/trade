@@ -1,10 +1,23 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { Plug, ShieldCheck, RefreshCw, Trash2, History, DownloadCloud } from "lucide-react";
-import { apiFetch } from "@/lib/api";
+import {
+  Plug,
+  ShieldCheck,
+  RefreshCw,
+  Trash2,
+  History,
+  DownloadCloud,
+  Pencil,
+  KeyRound,
+  Copy,
+  Upload,
+  Radio,
+  Download,
+} from "lucide-react";
+import { apiFetch, API_BASE } from "@/lib/api";
 import { useAppStore } from "@/lib/store";
 import { Badge, Button, Card, CardContent, CardHeader, CardTitle, Input, Label, Modal, Select } from "@/components/ui/primitives";
 
@@ -12,11 +25,17 @@ export default function BrokersPage() {
   const qc = useQueryClient();
   const toast = useAppStore((s) => s.toast);
   const [selected, setSelected] = useState<any>(null);
+  const [editing, setEditing] = useState<any>(null);
   const [displayName, setDisplayName] = useState("");
   const [accountId, setAccountId] = useState("");
   const [defaultSymbol, setDefaultSymbol] = useState("");
   const [creds, setCreds] = useState<Record<string, string>>({});
   const [logsConnId, setLogsConnId] = useState<string | null>(null);
+  const [bridgeConn, setBridgeConn] = useState<any>(null);
+  const [generatedKey, setGeneratedKey] = useState<string | null>(null);
+  const [ingestUrl, setIngestUrl] = useState<string>("");
+  const [eaCode, setEaCode] = useState<string>("");
+  const [autoSyncSec, setAutoSyncSec] = useState<number>(0);
 
   const { data: catalog = [] } = useQuery({
     queryKey: ["broker-catalog"],
@@ -36,6 +55,24 @@ export default function BrokersPage() {
     enabled: !!logsConnId,
   });
 
+  // Real-time auto-sync polling loop for active API-connected brokers
+  useEffect(() => {
+    if (!autoSyncSec || connections.length === 0) return;
+    const timer = setInterval(() => {
+      for (const c of connections) {
+        if (c.status === "verified" && c.account_id) {
+          apiFetch(`/api/v1/brokers/connections/${c.id}/sync`, { method: "POST" })
+            .then(() => {
+              qc.invalidateQueries({ queryKey: ["broker-conns"] });
+              qc.invalidateQueries({ queryKey: ["dashboard-summary"] });
+            })
+            .catch(() => {});
+        }
+      }
+    }, autoSyncSec * 1000);
+    return () => clearInterval(timer);
+  }, [autoSyncSec, connections, qc]);
+
   const connectMut = useMutation({
     mutationFn: () =>
       apiFetch("/api/v1/brokers/connections", {
@@ -49,44 +86,149 @@ export default function BrokersPage() {
           read_only_confirmed: true,
         }),
       }),
-    onSuccess: () => {
-      toast({ title: "Broker credentials encrypted & saved", description: "Use Test or Sync to verify live API handshake." });
+    onSuccess: (res: any) => {
+      toast({ title: "Broker saved securely", description: res.broker_code.startsWith("mt") ? "Open 'Bridge & Setup' to connect MT4/MT5 in real time." : "Click Test or Sync to verify live API handshake." });
       setSelected(null);
       setCreds({});
       setAccountId("");
       setDefaultSymbol("");
       qc.invalidateQueries({ queryKey: ["broker-conns"] });
+      if (res.broker_code === "mt4" || res.broker_code === "mt5") {
+        setBridgeConn(res);
+        setGeneratedKey(null);
+        setEaCode("");
+      }
     },
+    onError: (e: any) => toast({ title: "Save failed", description: e.message, variant: "error" }),
+  });
+
+  const updateMut = useMutation({
+    mutationFn: () =>
+      apiFetch(`/api/v1/brokers/connections/${editing.id}`, {
+        method: "PUT",
+        body: JSON.stringify({
+          display_name: displayName,
+          account_id: accountId || "",
+          credentials: Object.keys(creds).length > 0 ? creds : undefined,
+          settings: { default_symbol: defaultSymbol.toUpperCase() },
+        }),
+      }),
+    onSuccess: () => {
+      toast({ title: "Connection updated" });
+      setEditing(null);
+      setCreds({});
+      qc.invalidateQueries({ queryKey: ["broker-conns"] });
+    },
+    onError: (e: any) => toast({ title: "Update failed", description: e.message, variant: "error" }),
   });
 
   const testConn = async (id: string) => {
-    const res = await apiFetch(`/api/v1/brokers/connections/${id}/test`, { method: "POST" });
-    toast({ title: res.ok ? "Connection Verified" : "Connection Status", description: res.message, variant: res.ok ? "success" : "default" });
-    qc.invalidateQueries({ queryKey: ["broker-conns"] });
+    try {
+      const res = await apiFetch(`/api/v1/brokers/connections/${id}/test`, { method: "POST" });
+      toast({ title: res.ok ? "Connection Verified" : "Connection Status", description: res.message, variant: res.ok ? "success" : "default" });
+      qc.invalidateQueries({ queryKey: ["broker-conns"] });
+    } catch (e: any) {
+      toast({ title: "Test failed", description: e.message, variant: "error" });
+    }
   };
 
-  const syncConn = async (id: string, asyncJob = false) => {
-    const res = await apiFetch(`/api/v1/brokers/connections/${id}/sync?async_job=${asyncJob}`, { method: "POST" });
-    toast({
-      title: res.queued ? "Background Sync Queued" : res.ok ? "Sync Completed" : "Sync Status",
-      description: res.queued ? `Job ${res.job_id.slice(0, 8)} queued.` : `${res.message} (imported: ${res.imported_count ?? 0}, skipped dupes: ${res.skipped_duplicates ?? 0})`,
-      variant: res.ok || res.queued ? "success" : "default",
-    });
-    qc.invalidateQueries({ queryKey: ["broker-conns"] });
-    if (logsConnId === id) qc.invalidateQueries({ queryKey: ["broker-logs", id] });
+  const syncConn = async (id: string) => {
+    try {
+      const res = await apiFetch(`/api/v1/brokers/connections/${id}/sync`, { method: "POST" });
+      toast({
+        title: res.ok ? "Sync Completed" : "Sync Status",
+        description: `${res.message} (imported: ${res.imported_count ?? 0}, skipped dupes: ${res.skipped_duplicates ?? 0})`,
+        variant: res.ok ? "success" : "default",
+      });
+      qc.invalidateQueries({ queryKey: ["broker-conns"] });
+      qc.invalidateQueries({ queryKey: ["trades"] });
+      qc.invalidateQueries({ queryKey: ["accounts"] });
+      if (logsConnId === id) qc.invalidateQueries({ queryKey: ["broker-logs", id] });
+    } catch (e: any) {
+      toast({ title: "Sync failed", description: e.message, variant: "error" });
+    }
+  };
+
+  const generateKey = async (connId: string) => {
+    try {
+      const res = await apiFetch(`/api/v1/brokers/connections/${connId}/bridge-key`, { method: "POST" });
+      setGeneratedKey(res.bridge_key);
+      setIngestUrl(res.ingest_url);
+      qc.invalidateQueries({ queryKey: ["broker-conns"] });
+      toast({ title: "Real-Time Bridge Key Generated", description: "Copy this key now — it is shown only once.", variant: "success" });
+    } catch (e: any) {
+      toast({ title: "Key generation failed", description: e.message, variant: "error" });
+    }
+  };
+
+  const downloadAgent = async (connId: string) => {
+    const token = typeof window !== "undefined" ? localStorage.getItem("edgeledger_token") : "";
+    const url = `${API_BASE}/api/v1/brokers/connections/${connId}/mt5-agent.py?bridge_key=${encodeURIComponent(generatedKey || "PASTE_YOUR_BRIDGE_KEY_HERE")}`;
+    const res = await fetch(url, { headers: token ? { Authorization: `Bearer ${token}` } : {} });
+    const text = await res.text();
+    const blob = new Blob([text], { type: "text/x-python" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "edgeledger_mt5_agent.py";
+    a.click();
+    toast({ title: "Downloaded edgeledger_mt5_agent.py", description: "Run alongside MT5 Desktop on Windows." });
+  };
+
+  const loadEaCode = async (connId: string) => {
+    const token = typeof window !== "undefined" ? localStorage.getItem("edgeledger_token") : "";
+    const url = `${API_BASE}/api/v1/brokers/connections/${connId}/mt-ea?bridge_key=${encodeURIComponent(generatedKey || "PASTE_YOUR_BRIDGE_KEY_HERE")}`;
+    const res = await fetch(url, { headers: token ? { Authorization: `Bearer ${token}` } : {} });
+    setEaCode(await res.text());
+  };
+
+  const uploadStatement = async (connId: string, e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const fd = new FormData();
+    fd.append("file", file);
+    try {
+      const res = await apiFetch(`/api/v1/brokers/connections/${connId}/import-statement`, { method: "POST", body: fd });
+      toast({ title: res.ok ? "Statement Imported" : "Import Warning", description: res.message, variant: res.ok ? "success" : "default" });
+      qc.invalidateQueries({ queryKey: ["broker-conns"] });
+      qc.invalidateQueries({ queryKey: ["trades"] });
+      qc.invalidateQueries({ queryKey: ["accounts"] });
+    } catch (err: any) {
+      toast({ title: "Statement import failed", description: err.message, variant: "error" });
+    }
   };
 
   const delConn = (id: string) =>
     apiFetch(`/api/v1/brokers/connections/${id}`, { method: "DELETE" }).then(() => qc.invalidateQueries({ queryKey: ["broker-conns"] }));
+
+  const openEditModal = (c: any) => {
+    setEditing(c);
+    setDisplayName(c.display_name || "");
+    setAccountId(c.account_id || "");
+    setDefaultSymbol(c.settings?.default_symbol || "");
+    setCreds({});
+  };
+
+  const acctName = (id: string | null) => accounts.find((a: any) => a.id === id)?.name;
 
   return (
     <div className="space-y-5">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
         <div>
           <h1 className="text-xl font-bold tracking-tight">Broker Integrations</h1>
-          <p className="text-xs text-muted">Modular read-only adapters with Fernet encryption. Zero fake syncs.</p>
+          <p className="text-xs text-muted">Real-time read-only sync via Broker APIs, MT4/MT5 Bridge Agent, MQL EA, or Statement Upload.</p>
         </div>
-        <Link href="/import" className="text-xs text-accent hover:underline">Prefer CSV/Excel upload? Open Importer →</Link>
+        <div className="flex items-center gap-3 flex-wrap">
+          <div className="flex items-center gap-1.5 text-xs">
+            <Radio className={`h-3.5 w-3.5 ${autoSyncSec ? "text-profit animate-pulse" : "text-muted"}`} />
+            <Select value={String(autoSyncSec)} onChange={(e) => setAutoSyncSec(Number(e.target.value))} className="h-8 w-36 text-xs">
+              <option value="0">Auto-Sync: Off</option>
+              <option value="30">Auto-Sync: 30s</option>
+              <option value="60">Auto-Sync: 60s</option>
+              <option value="300">Auto-Sync: 5m</option>
+            </Select>
+          </div>
+          <Link href="/import" className="text-xs text-accent hover:underline">Open CSV Importer →</Link>
+        </div>
       </div>
 
       {/* Connected */}
@@ -96,18 +238,35 @@ export default function BrokersPage() {
           <CardContent className="space-y-2.5 text-xs">
             {connections.map((c: any) => (
               <div key={c.id} className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 rounded-lg border border-border p-3">
-                <div>
-                  <div className="font-semibold flex items-center gap-2">
+                <div className="space-y-1">
+                  <div className="font-semibold flex items-center gap-2 flex-wrap">
                     {c.display_name}
                     <Badge variant={c.status === "verified" ? "profit" : c.status === "error" ? "loss" : "warn"}>{c.status}</Badge>
+                    {c.account_id ? (
+                      <Badge variant="outline">Account: {acctName(c.account_id) || "Linked"}</Badge>
+                    ) : (
+                      <Badge variant="loss">Unlinked — click Edit</Badge>
+                    )}
+                    {c.has_bridge_key && <Badge variant="accent">Bridge Active</Badge>}
                   </div>
-                  {c.last_error && <p className="text-[11px] text-muted mt-1 max-w-2xl">{c.last_error}</p>}
+                  {c.last_sync_at && (
+                    <div className="text-[10px] text-muted font-mono">Last synced: {c.last_sync_at.slice(0, 19).replace("T", " ")} UTC</div>
+                  )}
+                  {c.last_error && <p className="text-[11px] text-muted max-w-2xl">{c.last_error}</p>}
                 </div>
-                <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
+                  {(c.broker_code === "mt4" || c.broker_code === "mt5") && (
+                    <Button size="sm" variant="primary" onClick={() => { setBridgeConn(c); setGeneratedKey(null); setEaCode(""); }}>
+                      <KeyRound className="h-3.5 w-3.5" /> Bridge &amp; Setup
+                    </Button>
+                  )}
+                  <Button size="sm" variant="outline" onClick={() => openEditModal(c)}>
+                    <Pencil className="h-3.5 w-3.5" /> Edit
+                  </Button>
                   <Button size="sm" variant="outline" onClick={() => testConn(c.id)}>
                     <RefreshCw className="h-3.5 w-3.5" /> Test
                   </Button>
-                  <Button size="sm" variant="secondary" onClick={() => syncConn(c.id, false)}>
+                  <Button size="sm" variant="secondary" onClick={() => syncConn(c.id)}>
                     <DownloadCloud className="h-3.5 w-3.5" /> Sync
                   </Button>
                   <Button size="sm" variant="outline" onClick={() => setLogsConnId(c.id)}>
@@ -130,8 +289,8 @@ export default function BrokersPage() {
             <div className="space-y-2">
               <div className="flex items-center justify-between">
                 <h3 className="text-sm font-bold">{b.name}</h3>
-                <Badge variant={b.supports_live_api_sync ? "accent" : "outline"}>
-                  {b.supports_live_api_sync ? "API + CSV" : "CSV / Bridge"}
+                <Badge variant="accent">
+                  {b.auth_type === "bridge" ? "Live Bridge + Cloud" : "API + CSV"}
                 </Badge>
               </div>
               <div className="flex flex-wrap gap-1">
@@ -151,6 +310,8 @@ export default function BrokersPage() {
               onClick={() => {
                 setSelected(b);
                 setDisplayName(b.name);
+                setAccountId(accounts[0]?.id || "");
+                setDefaultSymbol("");
                 setCreds({});
               }}
             >
@@ -160,21 +321,22 @@ export default function BrokersPage() {
         ))}
       </div>
 
+      {/* Add Connection Modal */}
       <Modal open={!!selected} onClose={() => setSelected(null)} title={`Configure ${selected?.name || ""} (Read-Only)`}>
         {selected && (
           <div className="space-y-3 text-xs">
             <p className="text-muted text-[11px]">{selected.docs_note}</p>
             <div><Label>Connection Label</Label><Input value={displayName} onChange={(e) => setDisplayName(e.target.value)} /></div>
             <div>
-              <Label>Target Trading Account (for synced executions)</Label>
+              <Label>Target Trading Account (required to import trades)</Label>
               <Select value={accountId} onChange={(e) => setAccountId(e.target.value)}>
-                <option value="">— Link later —</option>
+                <option value="">— Select an account —</option>
                 {accounts.map((a: any) => <option key={a.id} value={a.id}>{a.name} ({a.currency})</option>)}
               </Select>
             </div>
             <div>
-              <Label>Default Symbol (optional, e.g. BTCUSDT)</Label>
-              <Input value={defaultSymbol} onChange={(e) => setDefaultSymbol(e.target.value)} placeholder="BTCUSDT" />
+              <Label>Default Symbol(s) (optional, e.g. BTCUSDT,ETHUSDT — blank auto-discovers Binance)</Label>
+              <Input value={defaultSymbol} onChange={(e) => setDefaultSymbol(e.target.value)} placeholder="Auto-discover or BTCUSDT,ETHUSDT" />
             </div>
             {selected.required_fields.map((f: any) => (
               <div key={f.key}>
@@ -187,13 +349,124 @@ export default function BrokersPage() {
               </div>
             ))}
             <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 p-2.5 text-[11px] text-emerald-400">
-              Credentials are encrypted at rest with Fernet and masked in all responses. Never use trading/withdrawal keys.
+              Credentials are encrypted at rest with Fernet and masked in all responses. Never enter trading/withdrawal keys.
             </div>
-            <Button className="w-full" onClick={() => connectMut.mutate()}>Save Encrypted Connection</Button>
+            <Button className="w-full" onClick={() => connectMut.mutate()} disabled={connectMut.isPending}>
+              Save Encrypted Connection
+            </Button>
           </div>
         )}
       </Modal>
 
+      {/* Edit Connection Modal */}
+      <Modal open={!!editing} onClose={() => setEditing(null)} title={`Edit ${editing?.display_name || ""}`}>
+        {editing && (
+          <div className="space-y-3 text-xs">
+            <div><Label>Connection Label</Label><Input value={displayName} onChange={(e) => setDisplayName(e.target.value)} /></div>
+            <div>
+              <Label>Target Trading Account</Label>
+              <Select value={accountId} onChange={(e) => setAccountId(e.target.value)}>
+                <option value="">— Unlinked —</option>
+                {accounts.map((a: any) => <option key={a.id} value={a.id}>{a.name} ({a.currency})</option>)}
+              </Select>
+            </div>
+            <div>
+              <Label>Default Symbol(s) (comma-separated)</Label>
+              <Input value={defaultSymbol} onChange={(e) => setDefaultSymbol(e.target.value)} placeholder="BTCUSDT,ETHUSDT" />
+            </div>
+            <div className="border-t border-border pt-2 space-y-2">
+              <div className="text-[11px] text-muted">Update credentials (leave blank to keep existing):</div>
+              {(catalog.find((b: any) => b.code === editing.broker_code)?.required_fields || []).map((f: any) => (
+                <div key={f.key}>
+                  <Label>{f.label}</Label>
+                  <Input
+                    type={f.type === "password" ? "password" : "text"}
+                    placeholder={editing.masked_credentials?.[f.key] || "Not set"}
+                    value={creds[f.key] || ""}
+                    onChange={(e) => setCreds({ ...creds, [f.key]: e.target.value })}
+                  />
+                </div>
+              ))}
+            </div>
+            <Button className="w-full" onClick={() => updateMut.mutate()} disabled={updateMut.isPending}>
+              Save Changes
+            </Button>
+          </div>
+        )}
+      </Modal>
+
+      {/* MT4 / MT5 Real-Time Bridge & Setup Modal */}
+      <Modal open={!!bridgeConn} onClose={() => setBridgeConn(null)} title={`Real-Time ${bridgeConn?.broker_code?.toUpperCase()} Bridge & Setup`}>
+        {bridgeConn && (
+          <div className="space-y-3.5 text-xs">
+            {!bridgeConn.account_id && (
+              <div className="rounded border border-rose-500/40 bg-rose-500/10 p-2.5 text-[11px] text-rose-400">
+                Link a target Trading Account first (click <strong>Edit</strong>) so synced deals are saved to your journal.
+              </div>
+            )}
+
+            <div className="rounded-lg border border-border p-3 space-y-2">
+              <div className="font-semibold">Option 1 (Free &amp; Real-Time): EdgeLedger Bridge Key</div>
+              <p className="text-[11px] text-muted">
+                Generate a private Bridge Key and run our official MT5 Python Agent (15s live sync on Windows) or attach the MQL4/MQL5 Expert Advisor to any chart.
+              </p>
+              <Button size="sm" onClick={() => generateKey(bridgeConn.id)}>
+                <KeyRound className="h-3.5 w-3.5" /> {bridgeConn.has_bridge_key ? "Rotate Bridge Key" : "Generate Bridge Key"}
+              </Button>
+              {generatedKey && (
+                <div className="space-y-2 pt-2">
+                  <div className="flex items-center gap-2">
+                    <code className="flex-1 rounded bg-canvas px-2 py-1 text-[10px] font-mono break-all border border-border">{generatedKey}</code>
+                    <Button size="sm" variant="outline" onClick={() => { navigator.clipboard.writeText(generatedKey); toast({ title: "Bridge key copied" }); }}>
+                      <Copy className="h-3 w-3" />
+                    </Button>
+                  </div>
+                  <div className="text-[10px] text-muted font-mono break-all">Webhook: {ingestUrl}</div>
+                </div>
+              )}
+              <div className="flex flex-wrap gap-2 pt-1">
+                {bridgeConn.broker_code === "mt5" && (
+                  <Button size="sm" variant="secondary" onClick={() => downloadAgent(bridgeConn.id)}>
+                    <Download className="h-3.5 w-3.5" /> Download MT5 Python Agent
+                  </Button>
+                )}
+                <Button size="sm" variant="outline" onClick={() => loadEaCode(bridgeConn.id)}>
+                  Show {bridgeConn.broker_code.toUpperCase()} EA Code
+                </Button>
+              </div>
+              {eaCode && (
+                <div className="space-y-1 pt-2">
+                  <div className="flex justify-between items-center">
+                    <span className="text-[10px] text-muted">MQL Expert Advisor</span>
+                    <Button size="sm" variant="outline" onClick={() => { navigator.clipboard.writeText(eaCode); toast({ title: "EA code copied" }); }}>
+                      <Copy className="h-3 w-3" /> Copy
+                    </Button>
+                  </div>
+                  <pre className="max-h-40 overflow-auto rounded bg-canvas border border-border p-2 text-[10px] font-mono">{eaCode}</pre>
+                </div>
+              )}
+            </div>
+
+            <div className="rounded-lg border border-border p-3 space-y-2">
+              <div className="font-semibold">Option 2 (Instant): Upload Detailed Statement (HTML)</div>
+              <p className="text-[11px] text-muted">
+                In MT4/MT5: Account History → Right-click → <strong>Report → HTML</strong>, then upload here.
+              </p>
+              <label className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border px-3 text-xs font-medium cursor-pointer hover:bg-elevated">
+                <Upload className="h-3.5 w-3.5" /> Upload MT HTML Statement
+                <input type="file" accept=".htm,.html" className="hidden" onChange={(e) => uploadStatement(bridgeConn.id, e)} />
+              </label>
+            </div>
+
+            <div className="rounded-lg border border-border p-3 space-y-1 text-[11px] text-muted">
+              <div className="font-semibold text-foreground">Option 3 (Zero-PC Cloud): MetaApi Cloud</div>
+              <p>Click <strong>Edit</strong> and enter your optional <code>metaapi_token</code> and <code>metaapi_account_id</code> to sync MT4/MT5 directly from the cloud.</p>
+            </div>
+          </div>
+        )}
+      </Modal>
+
+      {/* Sync Logs Modal */}
       <Modal open={!!logsConnId} onClose={() => setLogsConnId(null)} title="Broker Synchronization Logs">
         <div className="space-y-2 text-xs max-h-80 overflow-y-auto">
           {syncLogs.length === 0 ? (
@@ -205,7 +478,7 @@ export default function BrokersPage() {
                   <Badge variant={l.status === "completed" ? "profit" : l.status === "failed" ? "loss" : "warn"}>{l.status}</Badge>
                   <span className="text-[10px] font-mono text-muted">{l.started_at?.slice(0, 19).replace("T", " ")}</span>
                 </div>
-                <div className="font-mono text-[11px]">fetched: {l.fetched_count} · imported: {l.imported_count} · dupes skipped: {l.skipped_duplicates}</div>
+                <div className="font-mono text-[11px]">mode: {l.sync_mode} · fetched: {l.fetched_count} · imported: {l.imported_count} · dupes: {l.skipped_duplicates}</div>
                 {l.error_message && <p className="text-[11px] text-loss">{l.error_message}</p>}
               </div>
             ))

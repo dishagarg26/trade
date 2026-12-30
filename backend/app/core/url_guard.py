@@ -30,6 +30,18 @@ APPROVED_BROKER_HOSTS: dict[str, set[str]] = {
     "angel_one": {
         "apiconnect.angelone.in",
     },
+    "mt4": {
+        "mt-provisioning-api-v1.agiliumtrade.ai",
+        "mt-client-api-v1.new-york.agiliumtrade.ai",
+        "mt-client-api-v1.london.agiliumtrade.ai",
+        "mt-client-api-v1.singapore.agiliumtrade.ai",
+    },
+    "mt5": {
+        "mt-provisioning-api-v1.agiliumtrade.ai",
+        "mt-client-api-v1.new-york.agiliumtrade.ai",
+        "mt-client-api-v1.london.agiliumtrade.ai",
+        "mt-client-api-v1.singapore.agiliumtrade.ai",
+    },
 }
 
 APPROVED_MARKET_DATA_HOSTS: set[str] = {
