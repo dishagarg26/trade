@@ -57,14 +57,104 @@ class BrokerUpdateSettingsRequest(BaseModel):
 
 class BridgeIngestPayload(BaseModel):
     source: str = "bridge_agent"
+    agent_version: Optional[str] = None
+    account_metrics: Optional[dict[str, Any]] = None
+    open_positions: Optional[list[dict[str, Any]]] = None
     trades: list[dict[str, Any]] = []
+
+
+class BridgeHeartbeatPayload(BaseModel):
+    source: str = "mt5_python_agent"
+    agent_version: Optional[str] = None
+    account_metrics: Optional[dict[str, Any]] = None
+    open_positions: Optional[list[dict[str, Any]]] = None
+
+
+HEARTBEAT_TTL_SECONDS = 60
+
+STATUS_LABELS: dict[str, str] = {
+    "pending_credentials": "Pending credentials",
+    "configured": "Configured",
+    "connecting": "Connecting",
+    "verified": "Connected and verified",
+    "synchronizing": "Synchronizing",
+    "disconnected": "Disconnected",
+    "auth_failed": "Authentication failed",
+    "error": "Disconnected",
+}
 
 
 def _hash_bridge_key(raw: str) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def _serialize_connection(c: BrokerConnection) -> dict:
+def _is_heartbeat_alive(iso_ts: Optional[str]) -> bool:
+    if not iso_ts:
+        return False
+    try:
+        dt = datetime.fromisoformat(str(iso_ts).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        age = (datetime.now(timezone.utc) - dt).total_seconds()
+        return -30 <= age < HEARTBEAT_TTL_SECONDS
+    except ValueError:
+        return False
+
+
+def _find_connection_by_bridge_key(db: Session, x_bridge_key: Optional[str]) -> BrokerConnection:
+    if not x_bridge_key or not x_bridge_key.startswith("el_br_"):
+        raise HTTPException(status_code=401, detail="Missing or invalid X-Bridge-Key header.")
+    incoming_hash = _hash_bridge_key(x_bridge_key.strip())
+    candidates = db.query(BrokerConnection).all()
+    for c in candidates:
+        stored_hash = (c.settings_json or {}).get("bridge_key_hash")
+        if stored_hash and hmac.compare_digest(str(stored_hash), incoming_hash):
+            return c
+    raise HTTPException(status_code=401, detail="Invalid or revoked Bridge Key.")
+
+
+def _count_imported_trades(db: Session, c: BrokerConnection) -> int:
+    if not c.account_id:
+        return 0
+    return (
+        db.query(Trade.id)
+        .filter(
+            Trade.user_id == c.user_id,
+            Trade.account_id == c.account_id,
+            Trade.external_id.isnot(None),
+            Trade.external_id != "",
+        )
+        .count()
+    )
+
+
+def _merge_runtime_telemetry(
+    conn: BrokerConnection,
+    *,
+    last_heartbeat_at: Optional[str] = None,
+    agent_version: Optional[str] = None,
+    account_metrics: Optional[dict[str, Any]] = None,
+    open_positions: Optional[list[dict[str, Any]]] = None,
+    metaapi_state: Optional[str] = None,
+    connection_status: Optional[str] = None,
+) -> None:
+    merged = dict(conn.settings_json or {})
+    if last_heartbeat_at is not None:
+        merged["last_heartbeat_at"] = last_heartbeat_at
+    if agent_version is not None:
+        merged["agent_version"] = str(agent_version)[:32]
+    if account_metrics is not None:
+        merged["account_metrics"] = account_metrics
+    if open_positions is not None:
+        merged["open_positions"] = open_positions[:100]
+    if metaapi_state is not None:
+        merged["metaapi_state"] = str(metaapi_state)[:48]
+    if connection_status is not None:
+        merged["connection_status"] = str(connection_status)[:48]
+    conn.settings_json = merged
+
+
+def _serialize_connection(c: BrokerConnection, db: Optional[Session] = None) -> dict:
     masked_fields = {}
     if c.encrypted_credentials:
         try:
@@ -74,16 +164,35 @@ def _serialize_connection(c: BrokerConnection) -> dict:
             masked_fields = {}
     s = dict(c.settings_json or {})
     has_bridge_key = bool(s.pop("bridge_key_hash", None))
+    last_heartbeat_at = s.get("last_heartbeat_at")
+    bridge_alive = _is_heartbeat_alive(last_heartbeat_at)
+    effective_status = c.status or "configured"
+    if has_bridge_key and last_heartbeat_at and not bridge_alive and effective_status == "verified":
+        # Only flip to disconnected when a bridge heartbeat previously existed and went stale
+        source = str((s.get("account_metrics") or {}).get("source") or "")
+        if source != "metaapi_cloud":
+            effective_status = "disconnected"
+    imported_count = _count_imported_trades(db, c) if db is not None else 0
     return {
         "id": c.id,
         "broker_code": c.broker_code,
         "display_name": c.display_name,
         "account_id": c.account_id,
-        "status": c.status,
+        "status": effective_status,
+        "status_label": STATUS_LABELS.get(effective_status, effective_status),
         "read_only_confirmed": c.read_only_confirmed,
         "masked_credentials": masked_fields,
         "has_bridge_key": has_bridge_key,
-        "settings": s,
+        "bridge_alive": bridge_alive,
+        "last_heartbeat_at": last_heartbeat_at,
+        "imported_trade_count": imported_count,
+        "account_metrics": s.get("account_metrics") or None,
+        "open_positions": s.get("open_positions") or [],
+        "agent_version": s.get("agent_version") or None,
+        "metaapi_state": s.get("metaapi_state") or None,
+        "connection_status": s.get("connection_status") or None,
+        "metaapi_configured": bool((settings.METAAPI_TOKEN or "").strip()),
+        "settings": {k: v for k, v in s.items() if k not in ("open_positions",)},
         "last_sync_at": c.last_sync_at.isoformat() if c.last_sync_at else None,
         "last_error": c.last_error,
         "created_at": c.created_at.isoformat() if c.created_at else None,
@@ -253,6 +362,8 @@ def run_broker_sync_for_connection(
     since_iso = conn.last_sync_at.isoformat() if conn.last_sync_at else None
 
     started = datetime.now(timezone.utc)
+    conn.status = "synchronizing"
+    db.flush()
     res = adapter.sync_trades(creds, since_iso=since_iso, symbol=sym)
     if res.get("provisioned_account_id") and not creds.get("metaapi_account_id"):
         creds["metaapi_account_id"] = res["provisioned_account_id"]
@@ -268,6 +379,13 @@ def run_broker_sync_for_connection(
         imported, skipped, warn_msg = _persist_normalized_trades(db, conn, fetched)
 
     completed = datetime.now(timezone.utc)
+    _merge_runtime_telemetry(
+        conn,
+        account_metrics=res.get("account_metrics"),
+        open_positions=res.get("open_positions"),
+        metaapi_state=res.get("metaapi_state"),
+        connection_status=res.get("connection_status"),
+    )
     if res.get("ok"):
         if not warn_msg:
             conn.last_sync_at = completed
@@ -275,9 +393,11 @@ def run_broker_sync_for_connection(
             conn.last_error = ""
             log_status = "completed"
         else:
+            conn.status = "verified"
             conn.last_error = warn_msg
             log_status = "partial"
     else:
+        conn.status = str(res.get("status") or ("configured" if res.get("sync_mode") in ("not_configured", "bridge_required") else "disconnected"))
         conn.last_error = res.get("message", "")
         log_status = "not_configured" if res.get("sync_mode") in ("not_configured", "bridge_required") else "failed"
 
@@ -299,11 +419,15 @@ def run_broker_sync_for_connection(
     db.commit()
     return {
         "ok": bool(res.get("ok")) and not warn_msg,
-        "status": log_status,
+        "status": conn.status,
+        "status_label": STATUS_LABELS.get(conn.status, conn.status),
+        "log_status": log_status,
         "sync_mode": res.get("sync_mode", "live_api"),
         "fetched_count": len(fetched),
         "imported_count": imported,
         "skipped_duplicates": skipped,
+        "account_metrics": res.get("account_metrics"),
+        "open_positions": res.get("open_positions") or [],
         "message": warn_msg or res.get("message", ""),
         "sync_log_id": sync_log.id,
     }
@@ -311,13 +435,18 @@ def run_broker_sync_for_connection(
 
 @router.get("/catalog")
 def broker_catalog():
-    return list_broker_specs()
+    specs = list_broker_specs()
+    metaapi_ready = bool((settings.METAAPI_TOKEN or "").strip())
+    for sp in specs:
+        if sp["code"] in ("mt4", "mt5"):
+            sp["metaapi_configured"] = metaapi_ready
+    return specs
 
 
 @router.get("/connections")
 def list_connections(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     rows = db.query(BrokerConnection).filter(BrokerConnection.user_id == user.id).order_by(BrokerConnection.created_at.desc()).all()
-    return [_serialize_connection(c) for c in rows]
+    return [_serialize_connection(c, db=db) for c in rows]
 
 
 @router.post("/connections", status_code=status.HTTP_201_CREATED)
@@ -351,7 +480,7 @@ def create_connection(payload: BrokerConnectRequest, user: User = Depends(get_cu
     log_audit(db, user.id, "broker.connect", "broker_connection", conn.id, {"broker": conn.broker_code})
     db.commit()
     db.refresh(conn)
-    return _serialize_connection(conn)
+    return _serialize_connection(conn, db=db)
 
 
 @router.put("/connections/{conn_id}")
@@ -389,13 +518,14 @@ def update_connection_settings(
             conn.last_error = msg
     if payload.settings is not None:
         merged = dict(conn.settings_json or {})
+        protected = {"bridge_key_hash", "last_heartbeat_at", "account_metrics", "open_positions"}
         for k, v in payload.settings.items():
-            if k != "bridge_key_hash":  # never allow overwriting bridge hash via settings PUT
+            if k not in protected:
                 merged[k] = v
         conn.settings_json = merged
     db.commit()
     db.refresh(conn)
-    return _serialize_connection(conn)
+    return _serialize_connection(conn, db=db)
 
 
 def _resolve_ingest_url(request: Request) -> str:
@@ -416,6 +546,7 @@ def generate_bridge_key(conn_id: str, request: Request, user: User = Depends(get
     merged = dict(conn.settings_json or {})
     merged["bridge_key_hash"] = _hash_bridge_key(raw_key)
     merged["bridge_enabled"] = True
+    merged.pop("last_heartbeat_at", None)  # require fresh heartbeat from new key before showing Bridge Active
     conn.settings_json = merged
     log_audit(db, user.id, "broker.bridge_key_rotated", "broker_connection", conn.id)
     db.commit()
@@ -439,8 +570,22 @@ def download_mt5_agent(
     conn = db.query(BrokerConnection).filter(BrokerConnection.id == conn_id, BrokerConnection.user_id == user.id).first()
     if not conn:
         raise HTTPException(status_code=404, detail="Broker connection not found.")
+    server_hint = ""
+    login_hint = ""
+    if conn.encrypted_credentials:
+        try:
+            raw_creds = json.loads(decrypt_secret(conn.encrypted_credentials) or "{}")
+            server_hint = str(raw_creds.get("server") or "").replace('"', "").strip()
+            login_hint = str(raw_creds.get("login") or "").replace('"', "").strip()
+        except Exception:
+            pass
     ingest_url = _resolve_ingest_url(request)
-    code = generate_mt5_python_agent(ingest_url=ingest_url, bridge_key=bridge_key.strip() or "PASTE_YOUR_BRIDGE_KEY_HERE")
+    code = generate_mt5_python_agent(
+        ingest_url=ingest_url,
+        bridge_key=bridge_key.strip() or "PASTE_YOUR_BRIDGE_KEY_HERE",
+        server_hint=server_hint,
+        login_hint=login_hint,
+    )
     return PlainTextResponse(
         content=code,
         headers={"Content-Disposition": 'attachment; filename="edgeledger_mt5_agent.py"'},
@@ -464,6 +609,35 @@ def get_mql_ea(
     return PlainTextResponse(content=code)
 
 
+@router.post("/heartbeat")
+def bridge_heartbeat(
+    payload: BridgeHeartbeatPayload,
+    x_bridge_key: Optional[str] = Header(default=None, alias="X-Bridge-Key"),
+    db: Session = Depends(get_db),
+):
+    """Receive read-only heartbeat + live account snapshot from Windows MT5 Bridge Agent."""
+    conn = _find_connection_by_bridge_key(db, x_bridge_key)
+    now = datetime.now(timezone.utc)
+    _merge_runtime_telemetry(
+        conn,
+        last_heartbeat_at=now.isoformat(),
+        agent_version=payload.agent_version,
+        account_metrics=payload.account_metrics,
+        open_positions=payload.open_positions,
+    )
+    conn.status = "verified"
+    conn.last_error = ""
+    db.commit()
+    return {
+        "ok": True,
+        "status": "verified",
+        "status_label": STATUS_LABELS["verified"],
+        "bridge_alive": True,
+        "last_heartbeat_at": now.isoformat(),
+        "imported_trade_count": _count_imported_trades(db, conn),
+    }
+
+
 @router.post("/ingest")
 def ingest_from_bridge(
     payload: BridgeIngestPayload,
@@ -471,29 +645,24 @@ def ingest_from_bridge(
     db: Session = Depends(get_db),
 ):
     """Real-time webhook ingest endpoint for MT4/MT5 Python Agent & MQL Expert Advisors."""
-    if not x_bridge_key or not x_bridge_key.startswith("el_br_"):
-        raise HTTPException(status_code=401, detail="Missing or invalid X-Bridge-Key header.")
-    incoming_hash = _hash_bridge_key(x_bridge_key.strip())
-    # Scan only connections that have a bridge key hash set
-    candidates = db.query(BrokerConnection).all()
-    conn = None
-    for c in candidates:
-        stored_hash = (c.settings_json or {}).get("bridge_key_hash")
-        if stored_hash and hmac.compare_digest(str(stored_hash), incoming_hash):
-            conn = c
-            break
-    if not conn:
-        raise HTTPException(status_code=401, detail="Invalid or revoked Bridge Key.")
-
+    conn = _find_connection_by_bridge_key(db, x_bridge_key)
     started = datetime.now(timezone.utc)
     imported, skipped, warn_msg = _persist_normalized_trades(db, conn, payload.trades)
     completed = datetime.now(timezone.utc)
+    _merge_runtime_telemetry(
+        conn,
+        last_heartbeat_at=completed.isoformat(),
+        agent_version=payload.agent_version,
+        account_metrics=payload.account_metrics,
+        open_positions=payload.open_positions,
+    )
     if not warn_msg:
         conn.last_sync_at = completed
         conn.status = "verified"
         conn.last_error = ""
         log_status = "completed"
     else:
+        conn.status = "verified"
         conn.last_error = warn_msg
         log_status = "partial"
 
@@ -514,9 +683,14 @@ def ingest_from_bridge(
     db.commit()
     return {
         "ok": not warn_msg,
+        "status": conn.status,
+        "status_label": STATUS_LABELS.get(conn.status, conn.status),
+        "bridge_alive": True,
+        "last_heartbeat_at": completed.isoformat(),
         "fetched_count": len(payload.trades),
         "imported_count": imported,
         "skipped_duplicates": skipped,
+        "imported_trade_count": _count_imported_trades(db, conn),
         "message": warn_msg or f"Ingested {imported} trade(s) in real time ({skipped} duplicates skipped).",
     }
 
@@ -589,10 +763,30 @@ def test_connection(conn_id: str, user: User = Depends(get_current_user), db: Se
         if res.get("provisioned_region"):
             creds["metaapi_region"] = res["provisioned_region"]
         conn.encrypted_credentials = encrypt_secret(json.dumps(creds))
+    _merge_runtime_telemetry(
+        conn,
+        account_metrics=res.get("account_metrics"),
+        open_positions=res.get("open_positions"),
+        metaapi_state=res.get("metaapi_state"),
+        connection_status=res.get("connection_status"),
+    )
     conn.status = res["status"]
     conn.last_error = "" if res["ok"] else res["message"]
     db.commit()
+    res["status_label"] = STATUS_LABELS.get(conn.status, conn.status)
     return res
+
+
+@router.get("/connections/{conn_id}/realtime")
+def get_connection_realtime(conn_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Return live read-only broker status, heartbeat, account metrics, and open positions."""
+    conn = db.query(BrokerConnection).filter(BrokerConnection.id == conn_id, BrokerConnection.user_id == user.id).first()
+    if not conn:
+        raise HTTPException(status_code=404, detail="Broker connection not found.")
+    data = _serialize_connection(conn, db=db)
+    data["read_only"] = True
+    data["heartbeat_ttl_seconds"] = HEARTBEAT_TTL_SECONDS
+    return data
 
 
 @router.post("/connections/{conn_id}/sync")

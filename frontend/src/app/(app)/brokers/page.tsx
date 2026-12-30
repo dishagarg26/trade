@@ -21,6 +21,30 @@ import { apiFetch, API_BASE } from "@/lib/api";
 import { useAppStore } from "@/lib/store";
 import { Badge, Button, Card, CardContent, CardHeader, CardTitle, Input, Label, Modal, Select } from "@/components/ui/primitives";
 
+const VANTAGE_SERVERS = [
+  "VantageInternational-Demo",
+  "VantageInternational-Live 15",
+  "VantageInternational-Live",
+  "VantageGlobal-Demo",
+  "VantageMarkets-Demo",
+];
+
+const STATUS_META: Record<string, { label: string; variant: "profit" | "loss" | "warn" | "accent" | "outline" }> = {
+  pending_credentials: { label: "Pending credentials", variant: "outline" },
+  configured: { label: "Configured", variant: "warn" },
+  connecting: { label: "Connecting", variant: "accent" },
+  verified: { label: "Connected and verified", variant: "profit" },
+  synchronizing: { label: "Synchronizing", variant: "accent" },
+  disconnected: { label: "Disconnected", variant: "loss" },
+  auth_failed: { label: "Authentication failed", variant: "loss" },
+  error: { label: "Disconnected", variant: "loss" },
+};
+
+function fmtUtc(ts: string | null | undefined): string {
+  if (!ts) return "Never";
+  return `${ts.slice(0, 19).replace("T", " ")} UTC`;
+}
+
 export default function BrokersPage() {
   const qc = useQueryClient();
   const toast = useAppStore((s) => s.toast);
@@ -44,6 +68,7 @@ export default function BrokersPage() {
   const { data: connections = [] } = useQuery({
     queryKey: ["broker-conns"],
     queryFn: () => apiFetch("/api/v1/brokers/connections"),
+    refetchInterval: 15000,
   });
   const { data: accounts = [] } = useQuery({
     queryKey: ["accounts"],
@@ -236,23 +261,52 @@ export default function BrokersPage() {
         <Card>
           <CardHeader><CardTitle>Configured Connections ({connections.length})</CardTitle></CardHeader>
           <CardContent className="space-y-2.5 text-xs">
-            {connections.map((c: any) => (
-              <div key={c.id} className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 rounded-lg border border-border p-3">
-                <div className="space-y-1">
+            {connections.map((c: any) => {
+              const sm = STATUS_META[c.status] || { label: c.status_label || c.status, variant: "outline" as const };
+              const metrics = c.account_metrics;
+              const isErrStatus = c.status === "auth_failed" || c.status === "disconnected" || c.status === "error";
+              return (
+              <div key={c.id} className="flex flex-col sm:flex-row sm:items-start justify-between gap-3 rounded-lg border border-border p-3">
+                <div className="space-y-1.5 min-w-0 flex-1">
                   <div className="font-semibold flex items-center gap-2 flex-wrap">
                     {c.display_name}
-                    <Badge variant={c.status === "verified" ? "profit" : c.status === "error" ? "loss" : "warn"}>{c.status}</Badge>
+                    <Badge variant={sm.variant}>{c.status_label || sm.label}</Badge>
                     {c.account_id ? (
                       <Badge variant="outline">Account: {acctName(c.account_id) || "Linked"}</Badge>
                     ) : (
                       <Badge variant="loss">Unlinked — click Edit</Badge>
                     )}
-                    {c.has_bridge_key && <Badge variant="accent">Bridge Active</Badge>}
+                    {c.bridge_alive ? (
+                      <Badge variant="profit">
+                        <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                        Bridge Active
+                      </Badge>
+                    ) : c.has_bridge_key && c.last_heartbeat_at ? (
+                      <Badge variant="loss">Bridge Disconnected</Badge>
+                    ) : c.has_bridge_key ? (
+                      <Badge variant="outline">Awaiting Heartbeat</Badge>
+                    ) : null}
+                    <Badge variant="outline" className="text-[10px]">Read-Only</Badge>
                   </div>
-                  {c.last_sync_at && (
-                    <div className="text-[10px] text-muted font-mono">Last synced: {c.last_sync_at.slice(0, 19).replace("T", " ")} UTC</div>
+                  <div className="flex flex-wrap gap-x-4 gap-y-1 text-[10px] text-muted font-mono">
+                    <span>Last sync: {fmtUtc(c.last_sync_at)}</span>
+                    <span>Heartbeat: {fmtUtc(c.last_heartbeat_at)}</span>
+                    <span>Imported trades: {c.imported_trade_count ?? 0}</span>
+                    {c.agent_version && <span>Agent v{c.agent_version}</span>}
+                  </div>
+                  {metrics && (
+                    <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] font-mono bg-canvas/70 border border-border rounded px-2 py-1 w-fit">
+                      <span>Balance: <strong>{Number(metrics.balance ?? 0).toLocaleString()} {metrics.currency || ""}</strong></span>
+                      <span>Equity: <strong>{Number(metrics.equity ?? 0).toLocaleString()} {metrics.currency || ""}</strong></span>
+                      <span>Open positions: <strong>{metrics.open_positions_count ?? (c.open_positions?.length || 0)}</strong></span>
+                      {metrics.server && <span className="text-muted">({metrics.server})</span>}
+                    </div>
                   )}
-                  {c.last_error && <p className="text-[11px] text-muted max-w-2xl">{c.last_error}</p>}
+                  {c.last_error && (
+                    <p className={`text-[11px] max-w-2xl break-words ${isErrStatus ? "text-loss" : "text-muted"}`}>
+                      {c.last_error}
+                    </p>
+                  )}
                 </div>
                 <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
                   {(c.broker_code === "mt4" || c.broker_code === "mt5") && (
@@ -277,7 +331,8 @@ export default function BrokersPage() {
                   </Button>
                 </div>
               </div>
-            ))}
+              );
+            })}
           </CardContent>
         </Card>
       )}
@@ -338,6 +393,23 @@ export default function BrokersPage() {
               <Label>Default Symbol(s) (optional, e.g. BTCUSDT,ETHUSDT — blank auto-discovers Binance)</Label>
               <Input value={defaultSymbol} onChange={(e) => setDefaultSymbol(e.target.value)} placeholder="Auto-discover or BTCUSDT,ETHUSDT" />
             </div>
+            {selected.code === "mt5" && (
+              <div className="space-y-1.5 rounded-lg border border-border bg-canvas/50 p-2.5">
+                <div className="flex items-center justify-between">
+                  <Label className="mb-0">Vantage Markets Server Preset</Label>
+                  <Badge variant={selected.metaapi_configured ? "profit" : "warn"} className="text-[10px]">
+                    {selected.metaapi_configured ? "MetaApi Cloud Ready" : "MetaApi Token Not Set"}
+                  </Badge>
+                </div>
+                <Select
+                  value={VANTAGE_SERVERS.includes(creds.server || "") ? creds.server : ""}
+                  onChange={(e) => { if (e.target.value) setCreds({ ...creds, server: e.target.value }); }}
+                >
+                  <option value="">— Select Vantage server or type custom below —</option>
+                  {VANTAGE_SERVERS.map((sv) => <option key={sv} value={sv}>{sv}</option>)}
+                </Select>
+              </div>
+            )}
             {selected.required_fields.map((f: any) => (
               <div key={f.key}>
                 <Label>{f.label}</Label>
@@ -378,6 +450,18 @@ export default function BrokersPage() {
             </div>
             <div className="border-t border-border pt-2 space-y-2">
               <div className="text-[11px] text-muted">Update credentials (leave blank to keep existing):</div>
+              {editing.broker_code === "mt5" && (
+                <div>
+                  <Label>Vantage Markets Server Preset</Label>
+                  <Select
+                    value={VANTAGE_SERVERS.includes(creds.server || "") ? creds.server : ""}
+                    onChange={(e) => { if (e.target.value) setCreds({ ...creds, server: e.target.value }); }}
+                  >
+                    <option value="">— Keep existing or select preset —</option>
+                    {VANTAGE_SERVERS.map((sv) => <option key={sv} value={sv}>{sv}</option>)}
+                  </Select>
+                </div>
+              )}
               {(catalog.find((b: any) => b.code === editing.broker_code)?.required_fields || []).map((f: any) => (
                 <div key={f.key}>
                   <Label>{f.label}</Label>
@@ -410,9 +494,14 @@ export default function BrokersPage() {
             )}
 
             <div className="rounded-lg border border-border p-3 space-y-2">
-              <div className="font-semibold">Option 1 (Free &amp; Real-Time): EdgeLedger Bridge Key</div>
+              <div className="flex items-center justify-between gap-2">
+                <div className="font-semibold">Mode 2 (Self-Hosted Windows / VPS): MT5 Bridge Agent</div>
+                <Badge variant={bridgeConn.bridge_alive ? "profit" : "outline"} className="text-[10px]">
+                  {bridgeConn.bridge_alive ? "Heartbeat Alive" : "No Recent Heartbeat"}
+                </Badge>
+              </div>
               <p className="text-[11px] text-muted">
-                Generate a private Bridge Key and run our official MT5 Python Agent (15s live sync on Windows) or attach the MQL4/MQL5 Expert Advisor to any chart.
+                Uses the official <code>MetaTrader5</code> Python library (strictly read-only: <code>account_info()</code>, <code>positions_get()</code>, <code>history_deals_get()</code>) to send heartbeats and deduplicated deals every 15s.
               </p>
               <Button size="sm" onClick={() => generateKey(bridgeConn.id)}>
                 <KeyRound className="h-3.5 w-3.5" /> {bridgeConn.has_bridge_key ? "Rotate Bridge Key" : "Generate Bridge Key"}
@@ -438,6 +527,12 @@ export default function BrokersPage() {
                   Show {bridgeConn.broker_code.toUpperCase()} EA Code
                 </Button>
               </div>
+              <div className="rounded bg-canvas border border-border p-2 text-[10px] text-muted font-mono space-y-0.5">
+                <div>1. pip install MetaTrader5 httpx</div>
+                <div>2. python edgeledger_mt5_agent.py --once  # test connection</div>
+                <div>3. python edgeledger_mt5_agent.py         # live 15s sync</div>
+                <div className="pt-1 text-foreground/80">Tip: set MT5_TERMINAL_PATH if Vantage MT5 is in a custom folder.</div>
+              </div>
               {eaCode && (
                 <div className="space-y-1 pt-2">
                   <div className="flex justify-between items-center">
@@ -451,8 +546,20 @@ export default function BrokersPage() {
               )}
             </div>
 
+            <div className="rounded-lg border border-border p-3 space-y-1.5 text-[11px] text-muted">
+              <div className="flex items-center justify-between gap-2">
+                <div className="font-semibold text-foreground">Mode 1 (Cloud Zero-PC): MetaApi Cloud</div>
+                <Badge variant={bridgeConn.metaapi_configured ? "profit" : "warn"} className="text-[10px]">
+                  {bridgeConn.metaapi_configured ? "Server Configured" : "METAAPI_TOKEN Missing"}
+                </Badge>
+              </div>
+              <p>
+                Provisions and deploys your Vantage MT5 account in MetaApi Cloud using only your Server + Login ID + Investor Password (read-only). Set <code>METAAPI_TOKEN</code> in Vercel Environment Variables to enable Mode 1.
+              </p>
+            </div>
+
             <div className="rounded-lg border border-border p-3 space-y-2">
-              <div className="font-semibold">Option 2 (Instant): Upload Detailed Statement (HTML)</div>
+              <div className="font-semibold">Option 3 (Instant Fallback): Upload Detailed Statement (HTML)</div>
               <p className="text-[11px] text-muted">
                 In MT4/MT5: Account History → Right-click → <strong>Report → HTML</strong>, then upload here.
               </p>
@@ -460,11 +567,6 @@ export default function BrokersPage() {
                 <Upload className="h-3.5 w-3.5" /> Upload MT HTML Statement
                 <input type="file" accept=".htm,.html" className="hidden" onChange={(e) => uploadStatement(bridgeConn.id, e)} />
               </label>
-            </div>
-
-            <div className="rounded-lg border border-border p-3 space-y-1 text-[11px] text-muted">
-              <div className="font-semibold text-foreground">Option 3 (Direct Zero-PC Cloud Login): MetaApi</div>
-              <p>Set <code>METAAPI_TOKEN</code> once in Vercel Environment Variables to connect MT4/MT5 directly from the cloud using only your Server + Login ID + Investor Password (no PC script needed).</p>
             </div>
           </div>
         )}
