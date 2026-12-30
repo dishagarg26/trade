@@ -155,8 +155,6 @@ class BinanceAdapter(GenericKeyAdapter):
         ok, msg = self.validate_credentials(credentials)
         if not ok:
             return {"ok": False, "trades": [], "message": msg}
-        if not symbol:
-            return {"ok": False, "trades": [], "message": "Binance /myTrades requires a symbol (e.g. BTCUSDT)."}
         api_key = str(credentials["api_key"]).strip()
         api_secret = str(credentials["api_secret"]).strip()
         try:
@@ -171,36 +169,58 @@ class BinanceAdapter(GenericKeyAdapter):
         from_id = None
         try:
             with httpx.Client(timeout=12.0) as client:
-                for _page in range(5):  # safe pagination cap
-                    params = [f"symbol={symbol.upper()}", "limit=500", f"timestamp={int(time.time()*1000)}", "recvWindow=5000"]
-                    if from_id is not None:
-                        params.append(f"fromId={from_id}")
-                    elif start_ms is not None:
-                        params.append(f"startTime={start_ms}")
-                    query = "&".join(params)
-                    sig = self._sign(query, api_secret)
-                    r = client.get(f"{base_url}/api/v3/myTrades?{query}&signature={sig}", headers={"X-MBX-APIKEY": api_key})
-                    if r.status_code != 200:
-                        return {"ok": False, "trades": trades, "message": f"Binance returned HTTP {r.status_code}."}
-                    batch = r.json()
-                    if not batch:
-                        break
-                    for item in batch:
-                        trades.append({
-                            "external_id": str(item["id"]),
-                            "symbol": item["symbol"],
-                            "asset_class": "crypto",
-                            "direction": "long" if item.get("isBuyer") else "short",
-                            "entry_time": datetime.fromtimestamp(item["time"] / 1000, tz=timezone.utc).isoformat(),
-                            "entry_price": str(item["price"]),
-                            "quantity": str(item["qty"]),
-                            "commissions": str(item.get("commission", "0")),
-                            "exchange": "BINANCE",
-                        })
-                    if len(batch) < 500:
-                        break
-                    from_id = int(batch[-1]["id"]) + 1
-            return {"ok": True, "trades": trades, "message": f"Fetched {len(trades)} Binance executions.", "sync_mode": "live_api"}
+                if not symbol:
+                    # Auto-discover active spot symbols from account balances when no default symbol is set
+                    acc_ts = int(time.time() * 1000)
+                    acc_q = f"timestamp={acc_ts}&recvWindow=5000"
+                    acc_sig = self._sign(acc_q, api_secret)
+                    ar = client.get(f"{base_url}/api/v3/account?{acc_q}&signature={acc_sig}", headers={"X-MBX-APIKEY": api_key})
+                    if ar.status_code != 200:
+                        return {"ok": False, "trades": [], "message": f"Binance account discovery failed (HTTP {ar.status_code}). Specify a symbol (e.g. BTCUSDT).", "sync_mode": "live_error"}
+                    bals = ar.json().get("balances", [])
+                    discovered = [
+                        f"{b['asset'].upper()}USDT"
+                        for b in bals
+                        if b.get("asset", "").upper() not in ("USDT", "USDC", "BUSD", "USD", "FDUSD")
+                        and (float(b.get("free", 0)) + float(b.get("locked", 0))) > 0
+                    ][:10]
+                    target_symbols = discovered or ["BTCUSDT", "ETHUSDT"]
+                else:
+                    target_symbols = [s.strip().upper() for s in symbol.split(",") if s.strip()][:10]
+                for target_sym in target_symbols:
+                    from_id = None
+                    for _page in range(5):  # safe pagination cap
+                        params = [f"symbol={target_sym}", "limit=500", f"timestamp={int(time.time()*1000)}", "recvWindow=5000"]
+                        if from_id is not None:
+                            params.append(f"fromId={from_id}")
+                        elif start_ms is not None:
+                            params.append(f"startTime={start_ms}")
+                        query = "&".join(params)
+                        sig = self._sign(query, api_secret)
+                        r = client.get(f"{base_url}/api/v3/myTrades?{query}&signature={sig}", headers={"X-MBX-APIKEY": api_key})
+                        if r.status_code == 400 and len(target_symbols) > 1:
+                            break  # skip non-existent USDT pair during auto-discovery
+                        if r.status_code != 200:
+                            return {"ok": False, "trades": trades, "message": f"Binance returned HTTP {r.status_code} for {target_sym}.", "sync_mode": "live_error"}
+                        batch = r.json()
+                        if not batch:
+                            break
+                        for item in batch:
+                            trades.append({
+                                "external_id": str(item["id"]),
+                                "symbol": item["symbol"],
+                                "asset_class": "crypto",
+                                "direction": "long" if item.get("isBuyer") else "short",
+                                "entry_time": datetime.fromtimestamp(item["time"] / 1000, tz=timezone.utc).isoformat(),
+                                "entry_price": str(item["price"]),
+                                "quantity": str(item["qty"]),
+                                "commissions": str(item.get("commission", "0")),
+                                "exchange": "BINANCE",
+                            })
+                        if len(batch) < 500:
+                            break
+                        from_id = int(batch[-1]["id"]) + 1
+            return {"ok": True, "trades": trades, "message": f"Fetched {len(trades)} Binance executions across {len(target_symbols)} symbol(s).", "sync_mode": "live_api"}
         except Exception as exc:
             return {"ok": False, "trades": trades, "message": _redact(f"Sync failed: {exc}", [api_key, api_secret])}
 
@@ -411,12 +431,19 @@ class IBKRAdapter(GenericKeyAdapter):
                 ref_code = sroot.findtext("ReferenceCode") or ""
                 if not ref_code:
                     return {"ok": False, "trades": [], "message": "IBKR did not return a ReferenceCode.", "sync_mode": "live_error"}
-                stmt = client.get(
-                    f"{base}/Universal/servlet/FlexStatementService.GetStatement",
-                    params={"t": token, "q": ref_code, "v": "3"},
-                )
-                stmt.raise_for_status()
-                trades = self._parse_flex_trades_xml(stmt.text)
+                stmt_text = ""
+                for attempt in range(3):
+                    stmt = client.get(
+                        f"{base}/Universal/servlet/FlexStatementService.GetStatement",
+                        params={"t": token, "q": ref_code, "v": "3"},
+                    )
+                    stmt.raise_for_status()
+                    stmt_text = stmt.text
+                    if "<ErrorCode>1019</ErrorCode>" in stmt_text and attempt < 2:
+                        time.sleep(2.0)
+                        continue
+                    break
+                trades = self._parse_flex_trades_xml(stmt_text)
             if symbol:
                 trades = [t for t in trades if t["symbol"] == symbol.upper()]
             if since_iso:
@@ -565,28 +592,269 @@ class UpstoxAdapter(GenericKeyAdapter):
             return {"ok": False, "trades": [], "message": _redact(f"Upstox sync failed: {exc}", [token]), "sync_mode": "live_error"}
 
 
+class AngelOneAdapter(GenericKeyAdapter):
+    """Read-only Angel One SmartAPI tradebook adapter."""
+
+    def test_connection(self, credentials: dict[str, Any]) -> dict[str, Any]:
+        ok, msg = self.validate_credentials(credentials)
+        if not ok:
+            return {"ok": False, "status": "pending_credentials", "message": msg}
+        api_key = str(credentials["api_key"]).strip()
+        jwt_token = str(credentials["jwt_token"]).strip()
+        base = validate_broker_base_url("angel_one", "https://apiconnect.angelone.in")
+        try:
+            with httpx.Client(timeout=8.0) as client:
+                r = client.get(
+                    f"{base}/rest/secure/angelbroking/user/v1/getProfile",
+                    headers={
+                        "Authorization": f"Bearer {jwt_token}",
+                        "X-PrivateKey": api_key,
+                        "Accept": "application/json",
+                        "X-UserType": "USER",
+                        "X-SourceID": "WEB",
+                    },
+                )
+            if r.status_code == 200 and r.json().get("status") is True:
+                return {"ok": True, "status": "verified", "message": "Angel One SmartAPI read-only session verified."}
+            return {"ok": False, "status": "error", "message": f"Angel One rejected session (HTTP {r.status_code})."}
+        except Exception as exc:
+            return {"ok": False, "status": "error", "message": _redact(f"Angel One API error: {exc}", [api_key, jwt_token])}
+
+    def sync_trades(
+        self,
+        credentials: dict[str, Any],
+        since_iso: Optional[str] = None,
+        symbol: Optional[str] = None,
+    ) -> dict[str, Any]:
+        ok, msg = self.validate_credentials(credentials)
+        if not ok:
+            return {"ok": False, "trades": [], "message": msg, "sync_mode": "not_configured"}
+        api_key = str(credentials["api_key"]).strip()
+        jwt_token = str(credentials["jwt_token"]).strip()
+        base = validate_broker_base_url("angel_one", "https://apiconnect.angelone.in")
+        try:
+            with httpx.Client(timeout=12.0) as client:
+                r = client.get(
+                    f"{base}/rest/secure/angelbroking/order/v1/getTradeBook",
+                    headers={
+                        "Authorization": f"Bearer {jwt_token}",
+                        "X-PrivateKey": api_key,
+                        "Accept": "application/json",
+                        "X-UserType": "USER",
+                        "X-SourceID": "WEB",
+                    },
+                )
+            if r.status_code != 200:
+                return {"ok": False, "trades": [], "message": f"Angel One tradebook returned HTTP {r.status_code}.", "sync_mode": "live_error"}
+            rows = (r.json().get("data")) or []
+            trades = []
+            for item in rows:
+                sym = str(item.get("tradingsymbol") or "").upper()
+                if symbol and sym != symbol.upper():
+                    continue
+                ts_raw = str(item.get("filltime") or "")
+                try:
+                    ts = datetime.strptime(ts_raw, "%H:%M:%S").replace(
+                        year=datetime.now(timezone.utc).year,
+                        month=datetime.now(timezone.utc).month,
+                        day=datetime.now(timezone.utc).day,
+                        tzinfo=timezone.utc,
+                    )
+                except ValueError:
+                    ts = datetime.now(timezone.utc)
+                trades.append({
+                    "external_id": str(item.get("tradeid") or item.get("orderid") or ""),
+                    "symbol": sym,
+                    "asset_class": "indian_fno" if item.get("exchange") in ("NFO", "BFO") else "indian_equity",
+                    "direction": "long" if str(item.get("transactiontype", "")).upper() == "BUY" else "short",
+                    "entry_time": ts.isoformat(),
+                    "entry_price": str(item.get("fillprice", "0")),
+                    "quantity": str(item.get("fillsize", "0")),
+                    "commissions": "0",
+                    "exchange": str(item.get("exchange") or "NSE"),
+                })
+            return {"ok": True, "trades": trades, "message": f"Fetched {len(trades)} Angel One tradebook executions.", "sync_mode": "live_api"}
+        except Exception as exc:
+            return {"ok": False, "trades": [], "message": _redact(f"Angel One sync failed: {exc}", [api_key, jwt_token]), "sync_mode": "live_error"}
+
+
+class MetaTraderAdapter(GenericKeyAdapter):
+    """Real-time MT4/MT5 adapter supporting:
+    1. MetaApi Cloud REST API (when `metaapi_token` + `metaapi_account_id` are supplied).
+    2. EdgeLedger Real-Time Bridge (`POST /api/v1/brokers/ingest` via Python MT5 Agent or MQL EA).
+    3. Direct MT4/MT5 HTML Detailed Statement upload.
+    """
+
+    def validate_credentials(self, credentials: dict[str, Any]) -> tuple[bool, str]:
+        if str(credentials.get("metaapi_token", "")).strip() and str(credentials.get("metaapi_account_id", "")).strip():
+            return True, "MetaApi Cloud bridge credentials validated."
+        if str(credentials.get("login", "")).strip() and str(credentials.get("server", "")).strip():
+            return True, "Account metadata saved. Use the Real-Time Bridge Agent, MQL EA, MetaApi Cloud, or Statement Upload to sync deals."
+        return False, "Enter either MetaApi Cloud Token + Account ID OR your MT Server + Login for Bridge/Statement sync."
+
+    def _region_client_url(self, region: str) -> str:
+        region_map = {
+            "new-york": "https://mt-client-api-v1.new-york.agiliumtrade.ai",
+            "london": "https://mt-client-api-v1.london.agiliumtrade.ai",
+            "singapore": "https://mt-client-api-v1.singapore.agiliumtrade.ai",
+        }
+        raw = region_map.get((region or "new-york").lower().strip(), region_map["new-york"])
+        return validate_broker_base_url(self.spec.code, raw)
+
+    def test_connection(self, credentials: dict[str, Any]) -> dict[str, Any]:
+        token = str(credentials.get("metaapi_token", "")).strip()
+        acc_id = str(credentials.get("metaapi_account_id", "")).strip()
+        region = str(credentials.get("metaapi_region", "new-york")).strip()
+        if not token or not acc_id:
+            return {
+                "ok": False,
+                "status": "configured",
+                "message": (
+                    f"{self.spec.name} does not expose a native cloud REST API for raw investor passwords. "
+                    "Click 'Bridge & Setup' to download the free real-time MT5 Python Agent / MQL EA, "
+                    "upload your HTML Statement, or add optional MetaApi Cloud credentials."
+                ),
+            }
+        try:
+            base = self._region_client_url(region)
+            with httpx.Client(timeout=12.0) as client:
+                r = client.get(
+                    f"{base}/users/current/accounts/{acc_id}/account-information",
+                    headers={"auth-token": token},
+                )
+            if r.status_code == 200:
+                info = r.json()
+                bal = info.get("balance")
+                return {
+                    "ok": True,
+                    "status": "verified",
+                    "message": f"{self.spec.name} live connection verified via MetaApi Cloud (balance: {bal} {info.get('currency', '')}).",
+                }
+            return {"ok": False, "status": "error", "message": f"MetaApi Cloud rejected credentials (HTTP {r.status_code})."}
+        except Exception as exc:
+            return {"ok": False, "status": "error", "message": _redact(f"MetaApi Cloud error: {exc}", [token])}
+
+    def sync_trades(
+        self,
+        credentials: dict[str, Any],
+        since_iso: Optional[str] = None,
+        symbol: Optional[str] = None,
+    ) -> dict[str, Any]:
+        token = str(credentials.get("metaapi_token", "")).strip()
+        acc_id = str(credentials.get("metaapi_account_id", "")).strip()
+        region = str(credentials.get("metaapi_region", "new-york")).strip()
+        if not token or not acc_id:
+            return {
+                "ok": False,
+                "trades": [],
+                "sync_mode": "bridge_required",
+                "message": (
+                    f"Use 'Bridge & Setup' on your {self.spec.name} connection to run the free real-time "
+                    "MT5 Python Agent / MQL EA (pushes directly to /api/v1/brokers/ingest), upload your "
+                    "MT4/MT5 HTML Statement, or configure optional MetaApi Cloud credentials."
+                ),
+            }
+        try:
+            from datetime import timedelta
+
+            base = self._region_client_url(region)
+            start_dt = (
+                datetime.fromisoformat(since_iso.replace("Z", "+00:00"))
+                if since_iso
+                else datetime.now(timezone.utc) - timedelta(days=90)
+            )
+            end_dt = datetime.now(timezone.utc) + timedelta(minutes=5)
+            with httpx.Client(timeout=20.0) as client:
+                r = client.get(
+                    f"{base}/users/current/accounts/{acc_id}/history-deals/time/{start_dt.isoformat()}/{end_dt.isoformat()}",
+                    headers={"auth-token": token},
+                )
+            if r.status_code != 200:
+                return {"ok": False, "trades": [], "sync_mode": "live_error", "message": f"MetaApi Cloud returned HTTP {r.status_code}."}
+            deals = r.json() if isinstance(r.json(), list) else r.json().get("deals", [])
+            by_pos: dict[str, list[dict[str, Any]]] = {}
+            for d in deals:
+                pid = str(d.get("positionId") or d.get("id") or "")
+                if pid and d.get("type") in ("DEAL_TYPE_BUY", "DEAL_TYPE_SELL"):
+                    by_pos.setdefault(pid, []).append(d)
+            trades = []
+            for pid, legs in by_pos.items():
+                legs.sort(key=lambda x: str(x.get("time", "")))
+                ins = [l for l in legs if l.get("entryType") == "DEAL_ENTRY_IN"]
+                outs = [l for l in legs if l.get("entryType") in ("DEAL_ENTRY_OUT", "DEAL_ENTRY_INOUT")]
+                if not ins:
+                    continue
+                entry = ins[0]
+                sym = str(entry.get("symbol") or "").upper()
+                if symbol and sym != symbol.upper():
+                    continue
+                direction = "long" if entry.get("type") == "DEAL_TYPE_BUY" else "short"
+                comm = sum(abs(float(l.get("commission") or 0)) for l in legs)
+                swap = sum(float(l.get("swap") or 0) for l in legs)
+                if outs:
+                    ex = outs[-1]
+                    gross = sum(float(l.get("profit") or 0) for l in outs)
+                    trades.append({
+                        "external_id": f"metaapi-pos-{pid}",
+                        "symbol": sym,
+                        "asset_class": "forex",
+                        "direction": direction,
+                        "status": "closed",
+                        "entry_time": str(entry.get("time")),
+                        "exit_time": str(ex.get("time")),
+                        "entry_price": str(entry.get("price", 0)),
+                        "exit_price": str(ex.get("price", 0)),
+                        "quantity": str(entry.get("volume", 0)),
+                        "commissions": str(round(comm, 4)),
+                        "swap_charges": str(round(swap, 4)),
+                        "gross_pnl": str(round(gross, 4)),
+                        "net_pnl": str(round(gross - comm + swap, 4)),
+                        "exchange": self.spec.code.upper(),
+                    })
+                else:
+                    trades.append({
+                        "external_id": f"metaapi-open-{pid}",
+                        "symbol": sym,
+                        "asset_class": "forex",
+                        "direction": direction,
+                        "status": "open",
+                        "entry_time": str(entry.get("time")),
+                        "entry_price": str(entry.get("price", 0)),
+                        "quantity": str(entry.get("volume", 0)),
+                        "commissions": str(round(comm, 4)),
+                        "exchange": self.spec.code.upper(),
+                    })
+            return {"ok": True, "trades": trades, "sync_mode": "metaapi_cloud", "message": f"Synced {len(trades)} {self.spec.name} trades via MetaApi Cloud."}
+        except Exception as exc:
+            return {"ok": False, "trades": [], "sync_mode": "live_error", "message": _redact(f"MetaApi sync failed: {exc}", [token])}
+
+
 BROKER_REGISTRY: dict[str, BaseBrokerAdapter] = {
-    "mt4": GenericKeyAdapter(BrokerSpec(
+    "mt4": MetaTraderAdapter(BrokerSpec(
         code="mt4", name="MetaTrader 4", asset_classes=["forex", "cfd", "futures"],
-        auth_type="bridge", read_only_scope="Investor (read-only) password or HTML/CSV export",
+        auth_type="bridge", read_only_scope="Read-Only MQL4 EA Bridge, MetaApi Cloud, or HTML Statement",
         required_fields=[
             {"key": "server", "label": "Broker Server", "type": "text"},
             {"key": "login", "label": "Account Login", "type": "text"},
-            {"key": "investor_password", "label": "Investor Password (Read-Only)", "type": "password"},
+            {"key": "metaapi_token", "label": "MetaApi Cloud Token (optional — for direct cloud sync)", "type": "password"},
+            {"key": "metaapi_account_id", "label": "MetaApi Account ID (optional)", "type": "text"},
+            {"key": "metaapi_region", "label": "MetaApi Region (new-york / london / singapore)", "type": "text"},
         ],
-        supports_live_api_sync=False, supports_csv_import=True, supports_pagination=False,
-        docs_note="MT4 lacks a native cloud REST API. Export your Detailed Statement CSV/HTML or run an authorized read-only MT4 bridge EA.",
+        supports_live_api_sync=True, supports_csv_import=True, supports_pagination=False,
+        docs_note="Real-time MT4 sync works via our free MQL4 EA Bridge, optional MetaApi Cloud credentials, or 1-click HTML Detailed Statement upload.",
     )),
-    "mt5": GenericKeyAdapter(BrokerSpec(
+    "mt5": MetaTraderAdapter(BrokerSpec(
         code="mt5", name="MetaTrader 5", asset_classes=["forex", "cfd", "futures", "stocks"],
-        auth_type="bridge", read_only_scope="Investor (read-only) password via MT5 Python Bridge",
+        auth_type="bridge", read_only_scope="Read-Only Python MT5 Agent, MQL5 EA, MetaApi Cloud, or HTML Statement",
         required_fields=[
             {"key": "server", "label": "Broker Server", "type": "text"},
             {"key": "login", "label": "Account Login", "type": "text"},
-            {"key": "investor_password", "label": "Investor Password (Read-Only)", "type": "password"},
+            {"key": "metaapi_token", "label": "MetaApi Cloud Token (optional — for direct cloud sync)", "type": "password"},
+            {"key": "metaapi_account_id", "label": "MetaApi Account ID (optional)", "type": "text"},
+            {"key": "metaapi_region", "label": "MetaApi Region (new-york / london / singapore)", "type": "text"},
         ],
-        supports_live_api_sync=False, supports_csv_import=True, supports_pagination=False,
-        docs_note="Live MT5 sync requires MetaTrader5 desktop terminal locally on Windows. CSV/XLSX export works everywhere.",
+        supports_live_api_sync=True, supports_csv_import=True, supports_pagination=False,
+        docs_note="Real-time MT5 sync works via our free downloadable Windows Python Agent (15s live push!), MQL5 EA, optional MetaApi Cloud, or HTML Statement upload.",
     )),
     "ibkr": IBKRAdapter(BrokerSpec(
         code="ibkr", name="Interactive Brokers", asset_classes=["stocks", "options", "futures", "forex", "cfd"],
@@ -641,7 +909,7 @@ BROKER_REGISTRY: dict[str, BaseBrokerAdapter] = {
         supports_live_api_sync=True, supports_csv_import=True, supports_pagination=False,
         docs_note="Read-only Upstox v2 profile handshake & tradebook CSV import.",
     )),
-    "angel_one": GenericKeyAdapter(BrokerSpec(
+    "angel_one": AngelOneAdapter(BrokerSpec(
         code="angel_one", name="Angel One", asset_classes=["indian_equity", "indian_fno", "stocks", "futures", "options"],
         auth_type="api_key", read_only_scope="SmartAPI Tradebook Read-Only Session",
         required_fields=[
