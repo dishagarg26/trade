@@ -45,7 +45,7 @@ def create_access_token(subject: str, extra: Optional[dict[str, Any]] = None) ->
     return jwt.encode(payload, settings.SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
 
 
-def create_refresh_token(subject: str) -> str:
+def create_refresh_token(subject: str, extra: Optional[dict[str, Any]] = None) -> str:
     now = datetime.now(timezone.utc)
     expire = now + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)
     payload: dict[str, Any] = {
@@ -55,6 +55,8 @@ def create_refresh_token(subject: str) -> str:
         "exp": int(expire.timestamp()),
         "jti": secrets.token_hex(16),
     }
+    if extra:
+        payload.update(extra)
     return jwt.encode(payload, settings.SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
 
 

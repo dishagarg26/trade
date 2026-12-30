@@ -29,7 +29,12 @@ from typing import Any, Optional
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.api.v1.helpers import invalidate_user_cache, recalculate_account_balance
+from app.api.v1.helpers import (
+    compute_open_position_costs,
+    effective_initial_balance,
+    invalidate_user_cache,
+    recalculate_account_balance,
+)
 from app.models.entities import (
     AccountTransaction,
     BrokerConnection,
@@ -510,13 +515,16 @@ def ingest_canonical_broker_deals(
         return {
             "deals_received": 0, "deals_inserted": 0, "deals_skipped": 0,
             "cash_flows_imported": 0, "trades_created": 0, "trades_updated": 0,
-            "orphan_exit_positions": [], "oldest_open_position_at": None, "warning": "",
+            "orphan_exit_positions": [], "oldest_open_position_at": None,
+            "last_committed_deal_at": None, "last_committed_deal_id": None,
+            "warning": "",
         }
     if not conn.account_id:
         return {
             "deals_received": len(raw_deals), "deals_inserted": 0, "deals_skipped": 0,
             "cash_flows_imported": 0, "trades_created": 0, "trades_updated": 0,
             "orphan_exit_positions": [], "oldest_open_position_at": None,
+            "last_committed_deal_at": None, "last_committed_deal_id": None,
             "warning": f"Link a trading account first (click Edit) to ingest {len(raw_deals)} canonical deal(s).",
         }
 
@@ -528,6 +536,7 @@ def ingest_canonical_broker_deals(
             "deals_received": len(raw_deals), "deals_inserted": 0, "deals_skipped": 0,
             "cash_flows_imported": 0, "trades_created": 0, "trades_updated": 0,
             "orphan_exit_positions": [], "oldest_open_position_at": None,
+            "last_committed_deal_at": None, "last_committed_deal_id": None,
             "warning": "Linked trading account not found.",
         }
 
@@ -727,11 +736,12 @@ def ingest_canonical_broker_deals(
                     TradeExecution.external_exec_id.in_(legacy_exec_ids),
                 ).delete(synchronize_session=False)
 
-            # Upsert exact canonical TradeExecution legs keyed by external_exec_id
+            # Upsert exact canonical TradeExecution legs scoped by (account_id, broker_code, external_exec_id)
             for leg in seg.legs:
                 ext_exec_id = f"{conn.broker_code}:deal:{leg.deal_id}"
                 existing_exec = db.query(TradeExecution).filter(
-                    TradeExecution.user_id == conn.user_id,
+                    TradeExecution.account_id == acct.id,
+                    TradeExecution.broker_code == conn.broker_code,
                     TradeExecution.external_exec_id == ext_exec_id,
                 ).first()
                 if existing_exec:
@@ -747,6 +757,8 @@ def ingest_canonical_broker_deals(
                         with db.begin_nested():
                             db.add(TradeExecution(
                                 user_id=conn.user_id,
+                                account_id=acct.id,
+                                broker_code=conn.broker_code,
                                 trade_id=trade_obj.id,
                                 side=leg.side,
                                 execution_role=leg.role,
@@ -762,6 +774,23 @@ def ingest_canonical_broker_deals(
                             db.flush()
                     except IntegrityError:
                         pass
+
+    # Compute durable committed broker-deal cursor (NEVER wall-clock!)
+    latest_deal = (
+        db.query(BrokerDeal.executed_at, BrokerDeal.broker_deal_id)
+        .filter(
+            BrokerDeal.account_id == acct.id,
+            BrokerDeal.broker_code == conn.broker_code,
+        )
+        .order_by(BrokerDeal.executed_at.desc(), BrokerDeal.broker_deal_id.desc())
+        .first()
+    )
+    last_committed_deal_at = None
+    last_committed_deal_id = None
+    if latest_deal and latest_deal[0]:
+        ldt = latest_deal[0]
+        last_committed_deal_at = (ldt if ldt.tzinfo else ldt.replace(tzinfo=timezone.utc)).isoformat()
+        last_committed_deal_id = str(latest_deal[1])
 
     # Compute oldest open position timestamp for durable incremental cursor
     oldest_open = (
@@ -792,6 +821,8 @@ def ingest_canonical_broker_deals(
         "trades_updated": trades_updated,
         "orphan_exit_positions": orphan_exits,
         "oldest_open_position_at": oldest_open_iso,
+        "last_committed_deal_at": last_committed_deal_at,
+        "last_committed_deal_id": last_committed_deal_id,
         "warning": (
             f"Orphan exit deal(s) without opening deal for position(s): {', '.join(orphan_exits[:5])}. Expand lookback window."
             if orphan_exits else ""
@@ -839,11 +870,23 @@ def build_broker_reconciliation_report(db: Session, conn: BrokerConnection) -> d
     broker_comm = sum((abs(to_decimal(d.commission)) for d in trading_deals), ZERO)
     broker_fee = sum((abs(to_decimal(d.fee)) for d in trading_deals), ZERO)
     broker_swap = sum((to_decimal(d.swap) for d in trading_deals), ZERO)
-    broker_realized_net = broker_gross - broker_comm - broker_fee + broker_swap
+    broker_total_trading_net = broker_gross - broker_comm - broker_fee + broker_swap
 
     journal_realized_net = sum((to_decimal(t.net_pnl) for t in trades if t.status in ("closed", "partial")), ZERO)
-    initial_bal = to_decimal(acct.initial_balance)
-    expected_bal = initial_bal + total_deposits - total_withdrawals - total_tx_fees + total_adjustments + journal_realized_net
+    open_position_costs = compute_open_position_costs(db, acct.id, trades)
+    broker_realized_net = broker_total_trading_net + open_position_costs
+    configured_initial = to_decimal(acct.initial_balance)
+    effective_initial = effective_initial_balance(db, acct)
+    double_count_prevented = effective_initial != configured_initial
+    expected_bal = (
+        effective_initial
+        + total_deposits
+        - total_withdrawals
+        - total_tx_fees
+        + total_adjustments
+        + journal_realized_net
+        - open_position_costs
+    )
     balance_drift = (broker_bal - expected_bal) if broker_bal is not None else None
     pnl_drift = (broker_realized_net - journal_realized_net) if trading_deals else ZERO
 
@@ -851,17 +894,46 @@ def build_broker_reconciliation_report(db: Session, conn: BrokerConnection) -> d
     for t in trades:
         by_status[t.status] += 1
 
+    # Commit-derived cursor (never wall-clock)
+    latest_deal = max(
+        deals,
+        key=lambda d: (
+            d.executed_at if d.executed_at.tzinfo else d.executed_at.replace(tzinfo=timezone.utc),
+            str(d.broker_deal_id).zfill(20),
+        ),
+    ) if deals else None
+    last_committed_at = (
+        (latest_deal.executed_at if latest_deal.executed_at.tzinfo else latest_deal.executed_at.replace(tzinfo=timezone.utc)).isoformat()
+        if latest_deal else None
+    )
+    last_committed_id = str(latest_deal.broker_deal_id) if latest_deal else None
+
+    is_reconciled = (abs(balance_drift) <= Decimal("0.02")) if balance_drift is not None else False
+    if broker_bal is None:
+        recon_status = "missing_broker_balance"
+    elif is_reconciled:
+        recon_status = "verified"
+    elif not cf_deals:
+        recon_status = "pending_full_deal_history"
+    else:
+        recon_status = "drift_detected"
+
     return {
         "connection_id": conn.id,
         "account_id": acct.id,
         "account_name": acct.name,
         "currency": acct.currency,
         "linked": True,
-        "initial_balance": float(q4(initial_bal)),
+        "initial_balance": float(q4(effective_initial)),
+        "configured_initial_balance": float(q4(configured_initial)),
+        "effective_initial_balance": float(q4(effective_initial)),
+        "balance_basis": "broker_cash_flow_deals" if double_count_prevented else "configured_initial_balance",
+        "initial_balance_double_count_prevented": double_count_prevented,
         "total_deposits": float(q4(total_deposits)),
         "total_withdrawals": float(q4(total_withdrawals)),
         "total_tx_fees": float(q4(total_tx_fees)),
         "total_adjustments": float(q4(total_adjustments)),
+        "open_position_costs": float(q4(open_position_costs)),
         "broker_deals_count": len(deals),
         "trading_deals_count": len(trading_deals),
         "cash_flow_deals_count": len(cf_deals),
@@ -877,10 +949,13 @@ def build_broker_reconciliation_report(db: Session, conn: BrokerConnection) -> d
         "broker_reported_balance": float(q4(broker_bal)) if broker_bal is not None else None,
         "broker_reported_equity": float(q4(broker_eq)) if broker_eq is not None else None,
         "balance_drift": float(q4(balance_drift)) if balance_drift is not None else None,
-        "is_reconciled": (abs(balance_drift) <= Decimal("0.02")) if balance_drift is not None else (abs(pnl_drift) <= Decimal("0.02")),
+        "is_reconciled": is_reconciled,
+        "reconciliation_status": recon_status,
         "open_positions_count": by_status["open"],
         "partial_positions_count": by_status["partial"],
         "closed_positions_count": by_status["closed"],
-        "sync_cursor_at": (conn.settings_json or {}).get("sync_cursor_at"),
+        "sync_cursor_at": (conn.settings_json or {}).get("sync_cursor_at") or last_committed_at,
+        "last_committed_deal_at": last_committed_at,
+        "last_committed_deal_id": last_committed_id,
         "oldest_open_position_at": (conn.settings_json or {}).get("oldest_open_position_at"),
     }

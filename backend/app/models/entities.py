@@ -50,6 +50,8 @@ class User(Base):
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     is_email_verified: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     onboarding_completed: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    token_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+    password_changed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     last_login_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False)
@@ -311,6 +313,8 @@ class TradeExecution(Base):
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
     user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False)
+    account_id: Mapped[Optional[str]] = mapped_column(String(36), ForeignKey("trading_accounts.id", ondelete="CASCADE"), index=True, nullable=True)
+    broker_code: Mapped[str] = mapped_column(String(32), default="", server_default="", nullable=False)
     trade_id: Mapped[str] = mapped_column(String(36), ForeignKey("trades.id", ondelete="CASCADE"), index=True, nullable=False)
     side: Mapped[str] = mapped_column(String(8), nullable=False)  # buy | sell
     execution_role: Mapped[str] = mapped_column(String(16), default="entry", nullable=False)  # entry | exit
@@ -327,7 +331,7 @@ class TradeExecution(Base):
     trade: Mapped["Trade"] = relationship(back_populates="executions")
 
     __table_args__ = (
-        UniqueConstraint("user_id", "external_exec_id", name="uq_trade_exec_user_ext"),
+        UniqueConstraint("account_id", "broker_code", "external_exec_id", name="uq_trade_exec_scope"),
     )
 
 

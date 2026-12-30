@@ -22,32 +22,35 @@ def generate_mt5_python_agent(
     login_hint: str = "",
 ) -> str:
     heartbeat_url = ingest_url.replace("/ingest", "/heartbeat")
-    return f'''r"""EdgeLedger Real-Time MetaTrader 5 Bridge Agent v3.0 (Windows / VPS — Strictly Read-Only).
+    return f'''r"""EdgeLedger Real-Time MetaTrader 5 Bridge Agent v3.1 (Windows / VPS — Strictly Read-Only).
 
-Phase 12 Financial Integrity Edition:
+Phase 13 Financial Integrity & Reliability Edition:
 - Sends ALL canonical MT5 raw deals (trading executions + balance/deposit/withdrawal/credit/charge/commission)
-  in safe batches of 100 so 1,000+ trade accounts sync cleanly without timeouts.
-- Uses durable server-returned `sync_cursor_at` & `oldest_open_position_at` so long-held positions
-  are never dropped during incremental sync.
+  in safe, resumable batches of 100 with per-batch retry & exponential backoff.
+- Uses durable committed broker-deal cursors (`last_committed_deal_at` & `last_committed_deal_id`)
+  and `oldest_open_position_at` — NEVER wall-clock skipping uncommitted deals.
+- Never reports sync success when any batch failed; exits non-zero on `--once` failure.
 - Strictly read-only: never places, modifies, or closes orders.
 """
 import argparse
 import os
 import sys
 import time
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import httpx
 import MetaTrader5 as mt5
 
-AGENT_VERSION = "3.0.0"
+AGENT_VERSION = "3.1.0"
 INGEST_URL = os.getenv("EDGELEDGER_INGEST_URL", "{ingest_url}")
 HEARTBEAT_URL = os.getenv("EDGELEDGER_HEARTBEAT_URL", "{heartbeat_url}")
 BRIDGE_KEY = os.getenv("EDGELEDGER_BRIDGE_KEY", "{bridge_key}")
 POLL_SECONDS = int(os.getenv("EDGELEDGER_POLL_SECONDS", "{poll_seconds}"))
 LOOKBACK_DAYS = int(os.getenv("EDGELEDGER_LOOKBACK_DAYS", "365"))
 BATCH_SIZE = int(os.getenv("EDGELEDGER_BATCH_SIZE", "100"))
+MAX_BATCH_RETRIES = int(os.getenv("EDGELEDGER_MAX_BATCH_RETRIES", "3"))
 
 DEFAULT_SERVER_HINT = "{server_hint}"
 DEFAULT_LOGIN_HINT = "{login_hint}"
@@ -237,45 +240,71 @@ def main():
                         hb_data = hb.json()
                         print(f"[{{_ts()}}] Heartbeat OK | balance={{metrics.get('balance')}} {{metrics.get('currency')}} equity={{metrics.get('equity')}} open={{len(positions)}}")
                         if not first_cycle:
-                            cursor_dt = _parse_iso(hb_data.get("sync_cursor_at"))
+                            cursor_dt = _parse_iso(hb_data.get("last_committed_deal_at") or hb_data.get("sync_cursor_at"))
                             oldest_open_dt = _parse_iso(hb_data.get("oldest_open_position_at"))
                             if cursor_dt:
-                                cand = cursor_dt - timedelta(days=2)
+                                cand = cursor_dt - timedelta(minutes=5)
                                 if oldest_open_dt and oldest_open_dt - timedelta(days=1) < cand:
                                     cand = oldest_open_dt - timedelta(days=1)
                                 last_since = cand
 
-                    # 2. Push canonical raw deals in safe batches of BATCH_SIZE
+                    # 2. Push canonical raw deals in safe, retried batches of BATCH_SIZE
                     deals = fetch_canonical_deals(last_since)
                     total_inserted = 0
                     total_skipped = 0
                     total_cf = 0
-                    for i in range(0, len(deals), BATCH_SIZE):
-                        batch = deals[i : i + BATCH_SIZE]
-                        r = client.post(
-                            INGEST_URL,
-                            headers=_headers(),
-                            json={{
-                                "source": "mt5_python_agent",
-                                "agent_version": AGENT_VERSION,
-                                "account_metrics": metrics,
-                                "open_positions": positions,
-                                "deals": batch,
-                            }},
-                        )
-                        if r.status_code == 200:
-                            d = r.json()
-                            total_inserted += int(d.get("deals_inserted") or 0)
-                            total_skipped += int(d.get("deals_skipped") or 0)
-                            total_cf += int(d.get("cash_flows_imported") or 0)
-                        else:
-                            print(f"[ERROR] Batch ingest HTTP {{r.status_code}}: {{r.text[:220]}}")
-                            if args.once:
-                                sys.exit(1)
+                    failed_batches = 0
+                    sync_run_id = uuid.uuid4().hex[:16]
+                    batches = [deals[i : i + BATCH_SIZE] for i in range(0, len(deals), BATCH_SIZE)]
+                    batch_total = len(batches)
+                    for idx, batch in enumerate(batches):
+                        is_final = idx == (batch_total - 1)
+                        payload_body = {{
+                            "source": "mt5_python_agent",
+                            "agent_version": AGENT_VERSION,
+                            "account_metrics": metrics,
+                            "open_positions": positions,
+                            "deals": batch,
+                            "sync_run_id": sync_run_id,
+                            "batch_index": idx + 1,
+                            "batch_total": batch_total,
+                            "is_final_batch": is_final,
+                            "had_batch_failures": failed_batches > 0,
+                        }}
+                        batch_ok = False
+                        for attempt in range(1, MAX_BATCH_RETRIES + 1):
+                            try:
+                                r = client.post(INGEST_URL, headers=_headers(), json=payload_body)
+                                if r.status_code == 200:
+                                    d = r.json()
+                                    if d.get("ok"):
+                                        total_inserted += int(d.get("deals_inserted") or 0)
+                                        total_skipped += int(d.get("deals_skipped") or 0)
+                                        total_cf += int(d.get("cash_flows_imported") or 0)
+                                        batch_ok = True
+                                        break
+                                    print(f"[WARN] Batch {{idx + 1}}/{{batch_total}} partial: {{d.get('message')}}")
+                                    break
+                                if r.status_code in (401, 409, 422):
+                                    print(f"[ERROR] Batch {{idx + 1}}/{{batch_total}} rejected (HTTP {{r.status_code}}): {{r.text[:220]}}")
+                                    break
+                                print(f"[WARN] Batch {{idx + 1}}/{{batch_total}} attempt {{attempt}} HTTP {{r.status_code}}; retrying...")
+                            except Exception as bexc:
+                                print(f"[WARN] Batch {{idx + 1}}/{{batch_total}} attempt {{attempt}} failed: {{bexc}}")
+                            if attempt < MAX_BATCH_RETRIES:
+                                time.sleep(min(2 ** attempt, 8))
+                        if not batch_ok:
+                            failed_batches += 1
                             break
-                    if deals:
+                    if failed_batches > 0:
+                        print(f"[ERROR] Sync incomplete | failed_batches={{failed_batches}} committed_new={{total_inserted}} dupes={{total_skipped}} cash_flows={{total_cf}}")
+                        if args.once:
+                            sys.exit(1)
+                    elif deals:
                         print(f"[{{_ts()}}] Canonical Sync OK | deals={{len(deals)}} new={{total_inserted}} dupes={{total_skipped}} cash_flows={{total_cf}}")
-                    first_cycle = False
+                        first_cycle = False
+                    else:
+                        first_cycle = False
             except Exception as exc:
                 print(f"[ERROR] Cycle failed: {{exc}}")
                 if args.once:

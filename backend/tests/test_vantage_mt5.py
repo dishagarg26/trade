@@ -219,7 +219,7 @@ def test_bridge_heartbeat_lifecycle_and_strict_bridge_active_rule():
         json={
             "source": "mt5_python_agent",
             "agent_version": "2.0.0",
-            "account_metrics": {"balance": 5000.0, "equity": 5022.5, "currency": "USD", "server": "VantageInternational-Demo", "open_positions_count": 1, "source": "windows_mt5_bridge"},
+            "account_metrics": {"login": "88001122", "balance": 5000.0, "equity": 5022.5, "currency": "USD", "server": "VantageInternational-Demo", "open_positions_count": 1, "source": "windows_mt5_bridge"},
             "open_positions": [{"ticket": "9001", "symbol": "EURUSD", "direction": "long", "volume": 0.1, "unrealized_pnl": 22.5}],
         },
     )
@@ -248,9 +248,10 @@ def test_bridge_heartbeat_lifecycle_and_strict_bridge_active_rule():
         "gross_pnl": "200.0",
         "net_pnl": "194.0",
     }
-    ing1 = client.post("/api/v1/brokers/ingest", headers={"X-Bridge-Key": bkey}, json={"source": "mt5_python_agent", "trades": [deal]})
+    mt5_id = {"login": "88001122", "server": "VantageInternational-Demo"}
+    ing1 = client.post("/api/v1/brokers/ingest", headers={"X-Bridge-Key": bkey}, json={"source": "mt5_python_agent", "account_metrics": mt5_id, "trades": [deal]})
     assert ing1.status_code == 200 and ing1.json()["imported_count"] == 1 and ing1.json()["imported_trade_count"] == 1
-    ing2 = client.post("/api/v1/brokers/ingest", headers={"X-Bridge-Key": bkey}, json={"source": "mt5_python_agent", "trades": [deal]})
+    ing2 = client.post("/api/v1/brokers/ingest", headers={"X-Bridge-Key": bkey}, json={"source": "mt5_python_agent", "account_metrics": mt5_id, "trades": [deal]})
     assert ing2.status_code == 200 and ing2.json()["imported_count"] == 0 and ing2.json()["skipped_duplicates"] == 1
 
     # Simulate stale heartbeat (> 60s old) -> bridge_alive False & status flips to "disconnected"
