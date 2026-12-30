@@ -3,7 +3,7 @@
 import React, { useState } from "react";
 import Link from "next/link";
 import { useQuery } from "@tanstack/react-query";
-import { ChevronLeft, ChevronRight, BookOpen } from "lucide-react";
+import { ChevronLeft, ChevronRight, BookOpen, Flame } from "lucide-react";
 import { apiFetch } from "@/lib/api";
 import { useAppStore } from "@/lib/store";
 import { Button, Card, CardContent, CardHeader, CardTitle } from "@/components/ui/primitives";
@@ -39,7 +39,7 @@ export default function CalendarPage() {
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-bold tracking-tight">Trading Calendar</h1>
-          <p className="text-xs text-muted">Click any date to inspect trades and complete your daily journal.</p>
+          <p className="text-xs text-muted">Unified P&amp;L, habits, Start My Day, Report Card, and EOD Review calendar. Click any date to open rituals.</p>
         </div>
         <div className="flex items-center gap-2">
           <Button variant="outline" size="icon" onClick={() => shiftMonth(-1)}><ChevronLeft className="h-4 w-4" /></Button>
@@ -77,29 +77,38 @@ export default function CalendarPage() {
           </div>
           <div className="grid grid-cols-7 gap-1.5">
             {Array.from({ length: firstWeekday }).map((_, i) => (
-              <div key={`pad-${i}`} className="min-h-[88px] rounded-lg bg-elevated/20" />
+              <div key={`pad-${i}`} className="min-h-[96px] rounded-lg bg-surface" />
             ))}
             {days.map((d: any) => {
               const dayNum = Number(d.date.slice(-2));
               const hasTrades = d.trades > 0;
+              const hasHabits = (d.habit_total || 0) > 0;
+              const anyRoutine = d.has_start_routine || d.has_report_card || d.has_eod_review;
               return (
                 <Link
                   key={d.date}
-                  href={`/journal?date=${d.date}`}
+                  href={`/routines?date=${d.date}`}
                   className={cn(
-                    "min-h-[88px] rounded-lg border p-2 flex flex-col justify-between transition-all hover:border-accent",
+                    "min-h-[96px] rounded-lg border p-2 flex flex-col justify-between transition-all hover:border-accent",
                     hasTrades
                       ? d.net_pnl > 0.01
                         ? "bg-emerald-500/10 border-emerald-500/30"
                         : d.net_pnl < -0.01
                         ? "bg-red-500/10 border-red-500/30"
-                        : "bg-elevated/60 border-border"
-                      : "bg-canvas border-border/50"
+                        : "bg-elevated border-border"
+                      : "bg-canvas border-border"
                   )}
                 >
-                  <div className="flex items-center justify-between">
+                  <div className="flex items-center justify-between gap-1">
                     <span className="text-[11px] font-semibold text-muted">{dayNum}</span>
-                    {d.has_journal && <BookOpen className="h-3 w-3 text-accent" />}
+                    <div className="flex items-center gap-1">
+                      {d.discipline_score !== null && d.discipline_score !== undefined && (
+                        <span className="text-[9px] font-mono font-bold px-1 rounded bg-indigo-500/20 text-indigo-400">
+                          D{d.discipline_score}
+                        </span>
+                      )}
+                      {d.has_journal && <BookOpen className="h-3 w-3 text-accent" />}
+                    </div>
                   </div>
                   {hasTrades && (
                     <div className="mt-1">
@@ -109,6 +118,21 @@ export default function CalendarPage() {
                       <div className="text-[10px] text-muted mt-0.5">{d.trades}t · {d.win_rate}% WR</div>
                     </div>
                   )}
+                  {(hasHabits || anyRoutine) && (
+                    <div className="flex items-center justify-between mt-1.5 pt-1 border-t border-border text-[9px] font-mono">
+                      <div className="flex items-center gap-0.5">
+                        {d.has_start_routine && <span title="Start My Day done" className="px-1 rounded bg-cyan-500/20 text-cyan-400">S</span>}
+                        {d.has_report_card && <span title="Report Card done" className="px-1 rounded bg-amber-500/20 text-amber-400">R</span>}
+                        {d.has_eod_review && <span title="EOD Review done" className="px-1 rounded bg-fuchsia-500/20 text-fuchsia-400">E</span>}
+                      </div>
+                      {hasHabits && (
+                        <span className="inline-flex items-center gap-0.5 text-muted">
+                          <Flame className="h-2.5 w-2.5 text-amber-400" />
+                          {d.habit_completed}/{d.habit_total}
+                        </span>
+                      )}
+                    </div>
+                  )}
                 </Link>
               );
             })}
@@ -116,7 +140,15 @@ export default function CalendarPage() {
         </CardContent>
       </Card>
 
-      {/* Weekly Summaries */}
+      {/* Legend + Weekly Summaries */}
+      <div className="flex items-center gap-4 text-[11px] text-muted flex-wrap">
+        <span className="inline-flex items-center gap-1"><span className="px-1 rounded bg-cyan-500/20 text-cyan-400 font-mono text-[9px]">S</span> Start My Day</span>
+        <span className="inline-flex items-center gap-1"><span className="px-1 rounded bg-amber-500/20 text-amber-400 font-mono text-[9px]">R</span> Report Card</span>
+        <span className="inline-flex items-center gap-1"><span className="px-1 rounded bg-fuchsia-500/20 text-fuchsia-400 font-mono text-[9px]">E</span> EOD Review</span>
+        <span className="inline-flex items-center gap-1"><Flame className="h-3 w-3 text-amber-400" /> Habits Done / Total</span>
+        <span className="inline-flex items-center gap-1"><span className="px-1 rounded bg-indigo-500/20 text-indigo-400 font-mono text-[9px]">D##</span> Discipline Score</span>
+      </div>
+
       {data?.weekly_summaries?.length > 0 && (
         <Card>
           <CardHeader><CardTitle>Weekly Summaries</CardTitle></CardHeader>

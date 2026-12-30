@@ -119,6 +119,40 @@ def _serialize_strategy(db: Session, s: Strategy, user_id: str) -> dict:
     }
 
 
+@router.get("/comparison")
+def compare_strategies(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Side-by-side playbook performance & rule adherence comparison across all user strategies."""
+    rows = (
+        db.query(Strategy)
+        .options(joinedload(Strategy.rules))
+        .filter(Strategy.user_id == user.id)
+        .order_by(Strategy.created_at.asc())
+        .all()
+    )
+    items = []
+    for s in rows:
+        data = _serialize_strategy(db, s, user.id)
+        st = data["stats"]
+        items.append({
+            "id": s.id,
+            "name": s.name,
+            "color": s.color,
+            "is_active": s.is_active,
+            "rules_count": len(s.rules or []),
+            "total_trades": st["total_trades"],
+            "closed_trades": st["closed_trades"],
+            "win_rate": st["win_rate"],
+            "net_pnl": st["net_pnl"],
+            "profit_factor": st["profit_factor"],
+            "expectancy": st["expectancy"],
+            "avg_r_multiple": st["avg_r_multiple"],
+            "adherence_pct": st["adherence_pct"],
+            "rule_violations": st["rule_violations"],
+        })
+    items.sort(key=lambda x: x["net_pnl"], reverse=True)
+    return {"strategies": items}
+
+
 @router.get("")
 def list_strategies(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     rows = (

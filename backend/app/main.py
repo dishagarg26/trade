@@ -22,9 +22,11 @@ from app.api.v1 import (
     live_market,
     mt5_market,
     notebook,
+    progress,
     psychology,
     replay,
     reports,
+    routines,
     sharing,
     strategies,
     subscriptions,
@@ -111,6 +113,8 @@ app.include_router(jobs.router, prefix=API_PREFIX)
 app.include_router(sharing.router, prefix=API_PREFIX)
 app.include_router(live_market.router, prefix=API_PREFIX)
 app.include_router(mt5_market.router, prefix=API_PREFIX)
+app.include_router(progress.router, prefix=API_PREFIX)
+app.include_router(routines.router, prefix=API_PREFIX)
 app.include_router(live_market.ws_router)
 app.include_router(ws.router)
 

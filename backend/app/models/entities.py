@@ -446,6 +446,8 @@ class JournalTemplate(Base):
     content_markdown: Mapped[str] = mapped_column(Text, default="", nullable=False)
     sections_json: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
     is_default: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    version: Mapped[int] = mapped_column(Integer, default=1, server_default="1", nullable=False)
+    parent_template_id: Mapped[Optional[str]] = mapped_column(String(36), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False)
 
@@ -477,6 +479,7 @@ class JournalEntry(Base):
     attachments_json: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
     tags_json: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
     is_pinned: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    is_favorite: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false", nullable=False)
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False)
@@ -912,4 +915,88 @@ class Mt5Tick(Base):
     __table_args__ = (
         UniqueConstraint("user_id", "connection_id", "broker_server", "symbol", "tick_time_msc", name="uq_mt5_tick_scope"),
         Index("ix_mt5_ticks_user_sym_ts", "user_id", "symbol", "tick_time_msc"),
+    )
+
+
+# ---------------------------------------------------------------------------
+# 12. Phase 15 — Progress Tracker, Habits, Start My Day, Report Cards & EOD
+# ---------------------------------------------------------------------------
+class TradingHabit(Base):
+    __tablename__ = "trading_habits"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False)
+    title: Mapped[str] = mapped_column(String(160), nullable=False)
+    description: Mapped[str] = mapped_column(String(500), default="", nullable=False)
+    category: Mapped[str] = mapped_column(String(32), default="discipline", nullable=False)  # pre_market | execution | risk | review | mindset | discipline
+    frequency: Mapped[str] = mapped_column(String(24), default="daily", nullable=False)  # daily | weekdays | weekly
+    target_count: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    weight: Mapped[int] = mapped_column(Integer, default=10, nullable=False)
+    color: Mapped[str] = mapped_column(String(16), default="#6366F1", nullable=False)
+    sort_order: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
+
+
+class HabitLog(Base):
+    __tablename__ = "habit_logs"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False)
+    habit_id: Mapped[str] = mapped_column(String(36), ForeignKey("trading_habits.id", ondelete="CASCADE"), index=True, nullable=False)
+    log_date: Mapped[datetime] = mapped_column(Date, index=True, nullable=False)
+    completed: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    notes: Mapped[str] = mapped_column(String(255), default="", nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("habit_id", "log_date", name="uq_habit_log_date"),
+        Index("ix_habit_logs_user_date", "user_id", "log_date"),
+    )
+
+
+class DailyRoutine(Base):
+    """Stores Start My Day, Daily Report Card, and End-of-Day Review per (user_id, routine_date)."""
+    __tablename__ = "daily_routines"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False)
+    routine_date: Mapped[datetime] = mapped_column(Date, index=True, nullable=False)
+
+    # Start My Day
+    market_outlook: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    watchlist_json: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    trading_plan: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    max_daily_loss: Mapped[Optional[Decimal]] = mapped_column(Numeric(20, 4), nullable=True)
+    max_trades_limit: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    risk_per_trade_pct: Mapped[Optional[Decimal]] = mapped_column(Numeric(8, 2), nullable=True)
+    emotional_readiness: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)  # 1-10
+    readiness_mood: Mapped[str] = mapped_column(String(32), default="", nullable=False)
+    pre_market_checklist_json: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    start_completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    # Daily Report Card
+    report_template_id: Mapped[Optional[str]] = mapped_column(String(36), ForeignKey("journal_templates.id", ondelete="SET NULL"), nullable=True)
+    discipline_score: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)  # 0-100
+    best_trade_id: Mapped[Optional[str]] = mapped_column(String(36), ForeignKey("trades.id", ondelete="SET NULL"), nullable=True)
+    worst_trade_id: Mapped[Optional[str]] = mapped_column(String(36), ForeignKey("trades.id", ondelete="SET NULL"), nullable=True)
+    lessons_learned: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    improvement_goals: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    report_card_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    report_completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    # End-of-Day Review
+    planned_vs_actual: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    eod_mistakes_json: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    eod_emotions_json: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    playbook_adherence_notes: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    self_assessment_rating: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)  # 1-5
+    next_session_prep: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    eod_completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("user_id", "routine_date", name="uq_daily_routine_date"),
     )

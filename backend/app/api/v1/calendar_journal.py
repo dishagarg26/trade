@@ -20,7 +20,7 @@ from app.api.v1.helpers import (
 from app.services.math_engine import to_decimal
 from app.core.database import get_db
 from app.core.deps import get_current_user
-from app.models.entities import JournalEntry, JournalTemplate, Trade, User
+from app.models.entities import DailyRoutine, HabitLog, JournalEntry, JournalTemplate, Trade, TradingHabit, User
 
 router = APIRouter(tags=["Calendar & Daily Journal"])
 
@@ -93,6 +93,20 @@ def get_calendar_month(
     )
     journal_dates = {j.entry_date.isoformat() for j in journals if j.entry_date}
 
+    # Unified Calendar enrichment: habits + Start My Day + Report Card + EOD Review
+    total_habits = db.query(TradingHabit.id).filter(TradingHabit.user_id == user.id, TradingHabit.is_active.is_(True)).count()
+    habit_done_map: dict[str, int] = defaultdict(int)
+    for hl in db.query(HabitLog).filter(
+        HabitLog.user_id == user.id, HabitLog.log_date >= first_day, HabitLog.log_date <= last_day, HabitLog.completed.is_(True)
+    ).all():
+        habit_done_map[hl.log_date.isoformat()] += 1
+    routine_map: dict[str, DailyRoutine] = {
+        r.routine_date.isoformat(): r
+        for r in db.query(DailyRoutine).filter(
+            DailyRoutine.user_id == user.id, DailyRoutine.routine_date >= first_day, DailyRoutine.routine_date <= last_day
+        ).all()
+    }
+
     day_map: dict[str, dict] = defaultdict(lambda: {"net_pnl": 0.0, "gross_pnl": 0.0, "trades": 0, "wins": 0, "losses": 0})
     for t in trades:
         event_dt = (t.exit_time or t.entry_time) if t.status in ("closed", "partial") else t.entry_time
@@ -133,6 +147,7 @@ def get_calendar_month(
             weekly_map[week_num]["net_pnl"] += np
             weekly_map[week_num]["trades"] += info["trades"]
             weekly_map[week_num]["trading_days"] += 1
+            r_obj = routine_map.get(key)
             days_list.append({
                 "date": key,
                 "net_pnl": np,
@@ -142,8 +157,15 @@ def get_calendar_month(
                 "losses": info["losses"],
                 "win_rate": wr,
                 "has_journal": key in journal_dates,
+                "habit_completed": habit_done_map.get(key, 0),
+                "habit_total": total_habits,
+                "has_start_routine": bool(r_obj and r_obj.start_completed_at),
+                "has_report_card": bool(r_obj and r_obj.report_completed_at),
+                "has_eod_review": bool(r_obj and r_obj.eod_completed_at),
+                "discipline_score": r_obj.discipline_score if r_obj else None,
             })
         else:
+            r_obj = routine_map.get(key)
             days_list.append({
                 "date": key,
                 "net_pnl": 0.0,
@@ -153,6 +175,12 @@ def get_calendar_month(
                 "losses": 0,
                 "win_rate": 0.0,
                 "has_journal": key in journal_dates,
+                "habit_completed": habit_done_map.get(key, 0),
+                "habit_total": total_habits,
+                "has_start_routine": bool(r_obj and r_obj.start_completed_at),
+                "has_report_card": bool(r_obj and r_obj.report_completed_at),
+                "has_eod_review": bool(r_obj and r_obj.eod_completed_at),
+                "discipline_score": r_obj.discipline_score if r_obj else None,
             })
 
     trading_days = win_days + loss_days
