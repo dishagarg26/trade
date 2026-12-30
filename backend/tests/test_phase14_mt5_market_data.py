@@ -281,3 +281,72 @@ def test_cross_user_isolation_and_sandbox_lockout():
     assert client.post("/api/v1/mt5-market/request-history", headers=hs, json={"symbol": "XAUUSD+", "timeframe": "15m"}).status_code == 403
     assert client.post("/api/v1/mt5-market/watchlist", headers=hs, json={"symbols": ["XAUUSD+"]}).status_code == 403
     assert client.get("/api/v1/mt5-market/status", headers=hs).json()["feed_state"] == "unavailable"
+
+
+def test_audit_connection_scoping_db_throttle_stale_recovery_and_sync_isolation():
+    """Verify Audit Items #5, #6, #7, #8:
+    - Two MT5 connections for the same user NEVER collide on identical symbols/candles.
+    - High-frequency quote pushes throttle DB flushes (cache_only=True within 30s) while UI still gets fresh quotes.
+    - Stale/disconnected feed recovers immediately to 'live' when fresh quote arrives.
+    - Market-data failures never affect Phase 13 trade sync or account balances.
+    """
+    from app.core.cache import cache
+
+    h, aid1, cid1, bkey1 = _setup_user_mt5("p14.audit@example.com", login="83000001", server="VantageMarkets-Live 15")
+    c2 = client.post("/api/v1/brokers/connections", headers=h, json={
+        "broker_code": "mt5", "display_name": "Vantage Secondary", "account_id": aid1,
+        "credentials": {"server": "VantageMarkets-Live 15", "login": "83000002", "investor_password": "ReadOnly123"},
+    })
+    assert c2.status_code == 201
+    cid2 = c2.json()["id"]
+    bkey2 = client.post(f"/api/v1/brokers/connections/{cid2}/bridge-key", headers=h).json()["bridge_key"]
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    # Connection 1 gets EURUSD 1.06067/1.06081 (exact Vantage parity format)
+    client.post("/api/v1/mt5-market/ingest/symbols", headers={"X-Bridge-Key": bkey1}, json={
+        "account_metrics": {"login": "83000001", "server": "VantageMarkets-Live 15"},
+        "symbols": [{"symbol": "EURUSD", "digits": 5, "contract_size": 100000, "bid": 1.06067, "ask": 1.06081, "spread_points": 14, "quote_time": now_iso}],
+    })
+    # Connection 2 gets EURUSD 1.07000/1.07020 — MUST NOT collide with Connection 1!
+    client.post("/api/v1/mt5-market/ingest/symbols", headers={"X-Bridge-Key": bkey2}, json={
+        "account_metrics": {"login": "83000002", "server": "VantageMarkets-Live 15"},
+        "symbols": [{"symbol": "EURUSD", "digits": 5, "contract_size": 100000, "bid": 1.07000, "ask": 1.07020, "spread_points": 20, "quote_time": now_iso}],
+    })
+    q1 = client.get(f"/api/v1/mt5-market/quotes?symbols=EURUSD&connection_id={cid1}", headers=h).json()
+    q2 = client.get(f"/api/v1/mt5-market/quotes?symbols=EURUSD&connection_id={cid2}", headers=h).json()
+    assert q1["quotes"][0]["bid"] == 1.06067
+    assert q2["quotes"][0]["bid"] == 1.07
+
+    # High-frequency quote push #1 flushes DB; push #2 immediately after is cache-only (protects Neon!)
+    p1 = client.post("/api/v1/mt5-market/ingest/quotes", headers={"X-Bridge-Key": bkey1}, json={
+        "account_metrics": {"login": "83000001", "server": "VantageMarkets-Live 15"},
+        "quotes": [{"symbol": "EURUSD", "bid": 1.06070, "ask": 1.06084, "spread_points": 14, "quote_time": now_iso}],
+    })
+    p2 = client.post("/api/v1/mt5-market/ingest/quotes", headers={"X-Bridge-Key": bkey1}, json={
+        "account_metrics": {"login": "83000001", "server": "VantageMarkets-Live 15"},
+        "quotes": [{"symbol": "EURUSD", "bid": 1.06075, "ask": 1.06089, "spread_points": 14, "quote_time": now_iso}],
+    })
+    assert p1.json()["db_flushed"] is True
+    assert p2.json()["db_flushed"] is False and p2.json()["cache_only"] is True
+    # UI still immediately receives fresh cached quote 1.06075!
+    assert client.get(f"/api/v1/mt5-market/quotes?symbols=EURUSD&connection_id={cid1}", headers=h).json()["quotes"][0]["bid"] == 1.06075
+
+    # Simulate stale/disconnected feed (>90s old) -> verify disconnected -> push fresh -> recovers to 'live'
+    old_iso = (datetime.now(timezone.utc) - timedelta(seconds=120)).isoformat()
+    cache.set(f"mt5mkt:lastq:{cid1}", old_iso, ttl_seconds=120)
+    stale_status = client.get(f"/api/v1/mt5-market/status?connection_id={cid1}", headers=h).json()
+    assert stale_status["feed_state"] == "disconnected"
+    client.post("/api/v1/mt5-market/ingest/quotes", headers={"X-Bridge-Key": bkey1}, json={
+        "account_metrics": {"login": "83000001", "server": "VantageMarkets-Live 15"},
+        "quotes": [{"symbol": "EURUSD", "bid": 1.06080, "ask": 1.06094, "spread_points": 14, "quote_time": datetime.now(timezone.utc).isoformat()}],
+    })
+    assert client.get(f"/api/v1/mt5-market/status?connection_id={cid1}", headers=h).json()["feed_state"] == "live"
+
+    # Market failure (409 mismatch) cannot affect Phase 13 account balance or trade sync
+    before_bal = next(a for a in client.get("/api/v1/accounts", headers=h).json() if a["id"] == aid1)["current_balance"]
+    assert client.post("/api/v1/mt5-market/ingest/rates", headers={"X-Bridge-Key": bkey1}, json={
+        "account_metrics": {"login": "WRONG", "server": "VantageMarkets-Live 15"},
+        "symbol": "EURUSD", "timeframe": "15m", "rates": [],
+    }).status_code == 409
+    after_bal = next(a for a in client.get("/api/v1/accounts", headers=h).json() if a["id"] == aid1)["current_balance"]
+    assert before_bal == after_bal

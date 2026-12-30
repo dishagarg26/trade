@@ -22,7 +22,7 @@ from sqlalchemy.orm import Session
 from app.api.v1.replay import _candle_to_chart_dict, ensure_candles
 from app.core.database import get_db
 from app.core.deps import get_current_user
-from app.models.entities import BacktestingSession, MarketCandle, SimulatedOrder, SimulatedTrade, User
+from app.models.entities import BacktestingSession, MarketCandle, Mt5Candle, SimulatedOrder, SimulatedTrade, User
 from app.services.backtest_engine import (
     DEFAULT_MULTIPLIERS,
     apply_fill_friction,
@@ -316,16 +316,23 @@ def create_session(payload: SessionCreate, user: User = Depends(get_current_user
 
     enforce_backtest_limit(db, user)
     sym = payload.symbol.strip() if payload.data_source == "mt5_broker" else payload.symbol.upper().strip()
-    if payload.data_source == "csv_upload":
-        eff_source = f"csv_upload:{user.id[:8]}"
-    elif payload.data_source == "mt5_broker":
-        eff_source = f"mt5:{user.id[:8]}"
+    if payload.data_source == "mt5_broker":
+        candles = (
+            db.query(Mt5Candle)
+            .filter(
+                Mt5Candle.user_id == user.id,
+                Mt5Candle.symbol == sym,
+                Mt5Candle.timeframe == payload.timeframe,
+            )
+            .order_by(Mt5Candle.timestamp.asc())
+            .all()
+        )
     else:
-        eff_source = payload.data_source
-    candles = ensure_candles(
-        db, sym, payload.timeframe, eff_source,
-        count=payload.total_bars, base_price=payload.base_price, owner_user_id=user.id,
-    )
+        eff_source = f"csv_upload:{user.id[:8]}" if payload.data_source == "csv_upload" else payload.data_source
+        candles = ensure_candles(
+            db, sym, payload.timeframe, eff_source,
+            count=payload.total_bars, base_price=payload.base_price, owner_user_id=user.id,
+        )
     if not candles:
         raise HTTPException(
             status_code=400,

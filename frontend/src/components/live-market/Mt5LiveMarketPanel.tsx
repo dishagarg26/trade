@@ -91,11 +91,18 @@ export function Mt5LiveMarketPanel() {
   const [timeframe, setTimeframe] = useState<string>("15m");
   const [includeTicks, setIncludeTicks] = useState<boolean>(false);
   const [toast, setToast] = useState<string>("");
+  const [tabVisible, setTabVisible] = useState<boolean>(true);
+
+  useEffect(() => {
+    const onVis = () => setTabVisible(!document.hidden);
+    document.addEventListener("visibilitychange", onVis);
+    return () => document.removeEventListener("visibilitychange", onVis);
+  }, []);
 
   const { data: statusData, refetch: refetchStatus } = useQuery({
     queryKey: ["mt5-mkt-status"],
     queryFn: () => apiFetch("/api/v1/mt5-market/status"),
-    refetchInterval: 5000,
+    refetchInterval: tabVisible ? 8000 : false,
   });
 
   const { data: symbolsData, isFetching: symsLoading } = useQuery({
@@ -106,7 +113,7 @@ export function Mt5LiveMarketPanel() {
       if (assetFilter !== "all") p.set("asset_class", assetFilter);
       return apiFetch(`/api/v1/mt5-market/symbols?${p.toString()}`);
     },
-    refetchInterval: 10000,
+    refetchInterval: tabVisible ? 15000 : false,
   });
 
   const { data: quotesData } = useQuery({
@@ -115,7 +122,7 @@ export function Mt5LiveMarketPanel() {
       const q = selectedSymbol ? `?symbols=${encodeURIComponent(selectedSymbol)}` : "";
       return apiFetch(`/api/v1/mt5-market/quotes${q}`);
     },
-    refetchInterval: 1500, // 1–2s target refresh for live broker bid/ask/spread & account equity
+    refetchInterval: !tabVisible ? false : statusData?.feed_state === "live" ? 2500 : 10000,
   });
 
   const { data: candlesData, isFetching: candlesLoading, refetch: refetchCandles } = useQuery({

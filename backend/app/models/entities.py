@@ -820,6 +820,7 @@ class ShareInvitation(Base):
 class Mt5Instrument(Base):
     """User-isolated broker symbol catalog & latest live quote metadata from MT5.
 
+    Scoped strictly by full `(user_id, connection_id, broker_server, symbol)`.
     Preserves exact broker symbol names, suffixes, contract sizes, currencies,
     and price precision (`digits`) without affecting trade reconciliation tables.
     """
@@ -827,9 +828,9 @@ class Mt5Instrument(Base):
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
     user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False)
-    connection_id: Mapped[Optional[str]] = mapped_column(String(36), ForeignKey("broker_connections.id", ondelete="SET NULL"), index=True, nullable=True)
+    connection_id: Mapped[str] = mapped_column(String(36), ForeignKey("broker_connections.id", ondelete="CASCADE"), index=True, nullable=False, default="", server_default="")
     broker_server: Mapped[str] = mapped_column(String(120), default="", index=True, nullable=False)
-    symbol: Mapped[str] = mapped_column(String(64), index=True, nullable=False)  # Exact broker symbol (preserves suffixes e.g. XAUUSD+, EURUSD.r)
+    symbol: Mapped[str] = mapped_column(String(64), index=True, nullable=False)  # Exact broker symbol (preserves suffixes e.g. XAUUSD.crp, EURUSD)
     description: Mapped[str] = mapped_column(String(255), default="", nullable=False)
     path: Mapped[str] = mapped_column(String(255), default="", nullable=False)  # MT5 group path e.g. Forex\Majors
     asset_class: Mapped[str] = mapped_column(String(32), default="other", index=True, nullable=False)  # forex | metals | indices | commodities | crypto | cfd | stocks | other
@@ -856,17 +857,47 @@ class Mt5Instrument(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False)
 
     __table_args__ = (
-        UniqueConstraint("user_id", "broker_server", "symbol", name="uq_mt5_inst_user_srv_sym"),
+        UniqueConstraint("user_id", "connection_id", "broker_server", "symbol", name="uq_mt5_inst_scope"),
         Index("ix_mt5_inst_user_asset", "user_id", "asset_class"),
     )
 
 
+class Mt5Candle(Base):
+    """Dedicated user/connection/server/symbol-isolated MT5 OHLCV candle store.
+
+    Guarantees ZERO 8-char truncation collisions across users, broker connections,
+    servers, or exact broker symbol suffixes (e.g. `XAUUSD` vs `XAUUSD.crp`).
+    """
+    __tablename__ = "mt5_candles"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False)
+    connection_id: Mapped[str] = mapped_column(String(36), ForeignKey("broker_connections.id", ondelete="CASCADE"), index=True, nullable=False)
+    broker_server: Mapped[str] = mapped_column(String(120), index=True, nullable=False)
+    symbol: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    timeframe: Mapped[str] = mapped_column(String(12), index=True, nullable=False)
+    timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True, nullable=False)
+    open: Mapped[Decimal] = mapped_column(Numeric(20, 8), nullable=False)
+    high: Mapped[Decimal] = mapped_column(Numeric(20, 8), nullable=False)
+    low: Mapped[Decimal] = mapped_column(Numeric(20, 8), nullable=False)
+    close: Mapped[Decimal] = mapped_column(Numeric(20, 8), nullable=False)
+    volume: Mapped[Decimal] = mapped_column(Numeric(24, 4), default=Decimal("0"), nullable=False)
+    spread: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("user_id", "connection_id", "broker_server", "symbol", "timeframe", "timestamp", name="uq_mt5_candle_scope"),
+        Index("ix_mt5_candles_lookup", "user_id", "symbol", "timeframe", "timestamp"),
+    )
+
+
 class Mt5Tick(Base):
-    """User-isolated historical MT5 tick snapshots from `copy_ticks_range()`."""
+    """User/connection/server/symbol-isolated historical MT5 tick snapshots from `copy_ticks_range()`."""
     __tablename__ = "mt5_ticks"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
     user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False)
+    connection_id: Mapped[str] = mapped_column(String(36), ForeignKey("broker_connections.id", ondelete="CASCADE"), index=True, nullable=False, default="", server_default="")
     broker_server: Mapped[str] = mapped_column(String(120), default="", nullable=False)
     symbol: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
     tick_time_msc: Mapped[int] = mapped_column(BigInteger, index=True, nullable=False)
@@ -879,6 +910,6 @@ class Mt5Tick(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
 
     __table_args__ = (
-        UniqueConstraint("user_id", "broker_server", "symbol", "tick_time_msc", name="uq_mt5_tick_dedup"),
+        UniqueConstraint("user_id", "connection_id", "broker_server", "symbol", "tick_time_msc", name="uq_mt5_tick_scope"),
         Index("ix_mt5_ticks_user_sym_ts", "user_id", "symbol", "tick_time_msc"),
     )

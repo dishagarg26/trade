@@ -57,8 +57,11 @@ HEARTBEAT_URL = os.getenv("EDGELEDGER_HEARTBEAT_URL", "{heartbeat_url}")
 MARKET_BASE_URL = os.getenv("EDGELEDGER_MARKET_URL", "{market_base_url}")
 BRIDGE_KEY = os.getenv("EDGELEDGER_BRIDGE_KEY", "{bridge_key}")
 POLL_SECONDS = int(os.getenv("EDGELEDGER_POLL_SECONDS", "{poll_seconds}"))
-MARKET_POLL_SECONDS = max(1.0, float(os.getenv("EDGELEDGER_MARKET_POLL_SECONDS", "1.5")))
+MARKET_POLL_SECONDS = max(1.5, float(os.getenv("EDGELEDGER_MARKET_POLL_SECONDS", "2.0")))
 ENABLE_MARKET_DATA = os.getenv("EDGELEDGER_ENABLE_MARKET_DATA", "1") != "0"
+DISCOVER_ALL_SYMBOLS = os.getenv("MT5_DISCOVER_ALL", "0") == "1"
+MAX_DISCOVER_SYMBOLS = 500
+PRIORITY_SYMBOLS = ("EURUSD", "XAUUSD", "GBPUSD", "USDJPY", "US30", "BTCUSD", "XAGUSD")
 LOOKBACK_DAYS = int(os.getenv("EDGELEDGER_LOOKBACK_DAYS", "365"))
 BATCH_SIZE = int(os.getenv("EDGELEDGER_BATCH_SIZE", "100"))
 MAX_BATCH_RETRIES = int(os.getenv("EDGELEDGER_MAX_BATCH_RETRIES", "3"))
@@ -214,6 +217,16 @@ def discover_and_push_symbols(client: httpx.Client, metrics: dict) -> list[str]:
         raw_syms = mt5.symbols_get() or []
     payload_syms = []
     selected_names = []
+    raw_syms = sorted(
+        raw_syms,
+        key=lambda x: (
+            0 if bool(getattr(x, "select", False)) else 1,
+            0 if any(str(getattr(x, "name", "")).upper().startswith(p) for p in PRIORITY_SYMBOLS) else 1,
+            str(getattr(x, "name", "")),
+        ),
+    )
+    if not DISCOVER_ALL_SYMBOLS:
+        raw_syms = raw_syms[:MAX_DISCOVER_SYMBOLS]
     for s in raw_syms:
         name = str(getattr(s, "name", "") or "").strip()
         if not name:
@@ -318,6 +331,8 @@ def market_data_worker(initial_selected: list[str]) -> None:
     last_cmd_poll = 0.0
     last_sym_refresh = time.monotonic()
     last_rate_refresh = 0.0
+    last_sent_sig = ""
+    last_sent_at = 0.0
     while not _stop_event.is_set():
         try:
             with _mt5_lock:
@@ -369,16 +384,20 @@ def market_data_worker(initial_selected: list[str]) -> None:
                             "market_open": (int(getattr(sinfo, "trade_mode", 4)) != 0) if sinfo is not None else True,
                         }})
                 if quotes:
-                    client.post(
-                        f"{{MARKET_BASE_URL}}/ingest/quotes",
-                        headers=_headers(),
-                        json={{
-                            "account_metrics": metrics,
-                            "agent_version": AGENT_VERSION,
-                            "quotes": quotes,
-                            "open_positions": positions,
-                        }},
-                    )
+                    sig = "|".join(f"{{q['symbol']}}:{{q['bid']}}:{{q['ask']}}" for q in quotes)
+                    if sig != last_sent_sig or (now_m - last_sent_at) >= 10.0:
+                        client.post(
+                            f"{{MARKET_BASE_URL}}/ingest/quotes",
+                            headers=_headers(),
+                            json={{
+                                "account_metrics": metrics,
+                                "agent_version": AGENT_VERSION,
+                                "quotes": quotes,
+                                "open_positions": positions,
+                            }},
+                        )
+                        last_sent_sig = sig
+                        last_sent_at = now_m
                 if now_m - last_rate_refresh > 60 and watchlist:
                     for sym in watchlist[:5]:
                         with _mt5_lock:

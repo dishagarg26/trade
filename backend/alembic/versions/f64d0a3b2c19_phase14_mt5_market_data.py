@@ -1,4 +1,5 @@
-"""Phase 14: Add isolated mt5_instruments and mt5_ticks tables for real-time multi-asset MT5 market data.
+"""Phase 14: Add isolated mt5_instruments, mt5_candles, and mt5_ticks tables with full
+(user_id, connection_id, broker_server, symbol) collision-free scoping.
 
 Revision ID: f64d0a3b2c19
 Revises: e53c9f2a1b08
@@ -26,7 +27,7 @@ def upgrade() -> None:
             "mt5_instruments",
             sa.Column("id", sa.String(length=36), primary_key=True),
             sa.Column("user_id", sa.String(length=36), sa.ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
-            sa.Column("connection_id", sa.String(length=36), sa.ForeignKey("broker_connections.id", ondelete="SET NULL"), nullable=True),
+            sa.Column("connection_id", sa.String(length=36), sa.ForeignKey("broker_connections.id", ondelete="CASCADE"), nullable=False, server_default=""),
             sa.Column("broker_server", sa.String(length=120), nullable=False, server_default=""),
             sa.Column("symbol", sa.String(length=64), nullable=False),
             sa.Column("description", sa.String(length=255), nullable=False, server_default=""),
@@ -53,7 +54,7 @@ def upgrade() -> None:
             sa.Column("volume", sa.Numeric(24, 4), nullable=False, server_default="0"),
             sa.Column("quote_time", sa.DateTime(timezone=True), nullable=True),
             sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
-            sa.UniqueConstraint("user_id", "broker_server", "symbol", name="uq_mt5_inst_user_srv_sym"),
+            sa.UniqueConstraint("user_id", "connection_id", "broker_server", "symbol", name="uq_mt5_inst_scope"),
         )
         op.create_index("ix_mt5_instruments_user_id", "mt5_instruments", ["user_id"])
         op.create_index("ix_mt5_instruments_connection_id", "mt5_instruments", ["connection_id"])
@@ -62,11 +63,39 @@ def upgrade() -> None:
         op.create_index("ix_mt5_instruments_asset_class", "mt5_instruments", ["asset_class"])
         op.create_index("ix_mt5_inst_user_asset", "mt5_instruments", ["user_id", "asset_class"])
 
+    if "mt5_candles" not in tables:
+        op.create_table(
+            "mt5_candles",
+            sa.Column("id", sa.String(length=36), primary_key=True),
+            sa.Column("user_id", sa.String(length=36), sa.ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
+            sa.Column("connection_id", sa.String(length=36), sa.ForeignKey("broker_connections.id", ondelete="CASCADE"), nullable=False),
+            sa.Column("broker_server", sa.String(length=120), nullable=False),
+            sa.Column("symbol", sa.String(length=64), nullable=False),
+            sa.Column("timeframe", sa.String(length=12), nullable=False),
+            sa.Column("timestamp", sa.DateTime(timezone=True), nullable=False),
+            sa.Column("open", sa.Numeric(20, 8), nullable=False),
+            sa.Column("high", sa.Numeric(20, 8), nullable=False),
+            sa.Column("low", sa.Numeric(20, 8), nullable=False),
+            sa.Column("close", sa.Numeric(20, 8), nullable=False),
+            sa.Column("volume", sa.Numeric(24, 4), nullable=False, server_default="0"),
+            sa.Column("spread", sa.Integer(), nullable=False, server_default="0"),
+            sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+            sa.UniqueConstraint("user_id", "connection_id", "broker_server", "symbol", "timeframe", "timestamp", name="uq_mt5_candle_scope"),
+        )
+        op.create_index("ix_mt5_candles_user_id", "mt5_candles", ["user_id"])
+        op.create_index("ix_mt5_candles_connection_id", "mt5_candles", ["connection_id"])
+        op.create_index("ix_mt5_candles_broker_server", "mt5_candles", ["broker_server"])
+        op.create_index("ix_mt5_candles_symbol", "mt5_candles", ["symbol"])
+        op.create_index("ix_mt5_candles_timeframe", "mt5_candles", ["timeframe"])
+        op.create_index("ix_mt5_candles_timestamp", "mt5_candles", ["timestamp"])
+        op.create_index("ix_mt5_candles_lookup", "mt5_candles", ["user_id", "symbol", "timeframe", "timestamp"])
+
     if "mt5_ticks" not in tables:
         op.create_table(
             "mt5_ticks",
             sa.Column("id", sa.String(length=36), primary_key=True),
             sa.Column("user_id", sa.String(length=36), sa.ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
+            sa.Column("connection_id", sa.String(length=36), sa.ForeignKey("broker_connections.id", ondelete="CASCADE"), nullable=False, server_default=""),
             sa.Column("broker_server", sa.String(length=120), nullable=False, server_default=""),
             sa.Column("symbol", sa.String(length=64), nullable=False),
             sa.Column("tick_time_msc", sa.BigInteger(), nullable=False),
@@ -77,9 +106,10 @@ def upgrade() -> None:
             sa.Column("volume", sa.Numeric(24, 4), nullable=False, server_default="0"),
             sa.Column("flags", sa.Integer(), nullable=False, server_default="0"),
             sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
-            sa.UniqueConstraint("user_id", "broker_server", "symbol", "tick_time_msc", name="uq_mt5_tick_dedup"),
+            sa.UniqueConstraint("user_id", "connection_id", "broker_server", "symbol", "tick_time_msc", name="uq_mt5_tick_scope"),
         )
         op.create_index("ix_mt5_ticks_user_id", "mt5_ticks", ["user_id"])
+        op.create_index("ix_mt5_ticks_connection_id", "mt5_ticks", ["connection_id"])
         op.create_index("ix_mt5_ticks_symbol", "mt5_ticks", ["symbol"])
         op.create_index("ix_mt5_ticks_tick_time_msc", "mt5_ticks", ["tick_time_msc"])
         op.create_index("ix_mt5_ticks_timestamp", "mt5_ticks", ["timestamp"])
@@ -92,5 +122,7 @@ def downgrade() -> None:
     tables = set(insp.get_table_names())
     if "mt5_ticks" in tables:
         op.drop_table("mt5_ticks")
+    if "mt5_candles" in tables:
+        op.drop_table("mt5_candles")
     if "mt5_instruments" in tables:
         op.drop_table("mt5_instruments")

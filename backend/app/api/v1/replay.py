@@ -26,7 +26,7 @@ from sqlalchemy.orm import Session
 from app.api.v1.helpers import serialize_trade
 from app.core.database import get_db
 from app.core.deps import get_current_user
-from app.models.entities import JournalEntry, MarketCandle, Mt5Tick, Trade, User
+from app.models.entities import JournalEntry, MarketCandle, Mt5Candle, Mt5Tick, Trade, User
 from app.services.backtest_engine import generate_synthetic_candles
 from app.services.indicators import atr, bollinger_bands, ema, macd, rsi, sma, vwap
 from app.services.market_data import (
@@ -549,62 +549,83 @@ def get_trade_replay(
         raise HTTPException(status_code=404, detail="Trade not found.")
 
     user_csv_source = f"csv_upload:{user.id[:8]}"
-    user_mt5_source = f"mt5:{user.id[:8]}"
-    real_candles = (
-        db.query(MarketCandle)
+    # Strictly prefer user's own collision-free Mt5Candle rows (full user_id + exact symbol)
+    mt5_rows = (
+        db.query(Mt5Candle)
         .filter(
-            MarketCandle.symbol == trade.symbol,
-            MarketCandle.timeframe == timeframe,
-            or_(
-                (MarketCandle.data_source == user_mt5_source) & (MarketCandle.owner_user_id == user.id),
-                (MarketCandle.data_source == user_csv_source) & (MarketCandle.owner_user_id == user.id),
-                (MarketCandle.owner_user_id.is_(None) & (MarketCandle.data_source != "synthetic_demo")),
-            ),
+            Mt5Candle.user_id == user.id,
+            Mt5Candle.symbol == trade.symbol,
+            Mt5Candle.timeframe == timeframe,
         )
-        .order_by(MarketCandle.timestamp.asc())
+        .order_by(Mt5Candle.timestamp.asc())
         .all()
     )
-    # Require real candles to actually overlap trade window; never masquerade unrelated bars as trade coverage
-    et_utc = trade.entry_time if trade.entry_time.tzinfo else trade.entry_time.replace(tzinfo=timezone.utc)
-    xt_utc = (trade.exit_time if trade.exit_time.tzinfo else trade.exit_time.replace(tzinfo=timezone.utc)) if trade.exit_time else et_utc
-    overlapping_real = [
-        c for c in real_candles
-        if (c.timestamp if c.timestamp.tzinfo else c.timestamp.replace(tzinfo=timezone.utc)) >= (et_utc - timedelta(days=2))
-        and (c.timestamp if c.timestamp.tzinfo else c.timestamp.replace(tzinfo=timezone.utc)) <= (xt_utc + timedelta(days=2))
-    ]
-    def _public_source(ds: str) -> str:
-        if ds.startswith("mt5:"):
-            return "mt5_broker"
-        if ds.startswith("csv_upload"):
-            return "csv_upload"
-        return ds
-
-    if overlapping_real:
-        # Prefer actual MT5 broker candles when both MT5 and another source overlap
-        mt5_overlap = [c for c in overlapping_real if c.data_source == user_mt5_source]
-        chosen = mt5_overlap if mt5_overlap else overlapping_real
-        data_source = _public_source(chosen[0].data_source)
-        candles = chosen
-    elif real_candles:
-        # Keep real candles for honest "no_coverage" status rather than fabricating synthetic OHLCV over real data
-        data_source = _public_source(real_candles[0].data_source)
-        candles = real_candles
+    if mt5_rows:
+        et_utc = trade.entry_time if trade.entry_time.tzinfo else trade.entry_time.replace(tzinfo=timezone.utc)
+        xt_utc = (trade.exit_time if trade.exit_time.tzinfo else trade.exit_time.replace(tzinfo=timezone.utc)) if trade.exit_time else et_utc
+        mt5_overlap = [
+            c for c in mt5_rows
+            if (c.timestamp if c.timestamp.tzinfo else c.timestamp.replace(tzinfo=timezone.utc)) >= (et_utc - timedelta(days=2))
+            and (c.timestamp if c.timestamp.tzinfo else c.timestamp.replace(tzinfo=timezone.utc)) <= (xt_utc + timedelta(days=2))
+        ]
+        data_source = "mt5_broker"
+        candles = mt5_overlap if mt5_overlap else mt5_rows
     else:
-        data_source = "synthetic_demo"
-        tf_min = {"1m": 1, "5m": 5, "15m": 15, "1h": 60, "4h": 240, "1d": 1440}.get(timeframe, 15)
-        start_dt = et_utc - timedelta(minutes=tf_min * 40)
-        candles = ensure_candles(
-            db,
-            symbol=f"REPLAY_{trade.symbol}_{trade.id[:6].upper()}",
-            timeframe=timeframe,
-            data_source="synthetic_demo",
-            count=140,
-            base_price=float(trade.entry_price),
-            start_dt=start_dt,
-            owner_user_id=user.id,
+        real_candles = (
+            db.query(MarketCandle)
+            .filter(
+                MarketCandle.symbol == trade.symbol,
+                MarketCandle.timeframe == timeframe,
+                or_(
+                    (MarketCandle.data_source == user_csv_source) & (MarketCandle.owner_user_id == user.id),
+                    (MarketCandle.owner_user_id.is_(None) & (MarketCandle.data_source != "synthetic_demo")),
+                ),
+            )
+            .order_by(MarketCandle.timestamp.asc())
+            .all()
         )
+        et_utc = trade.entry_time if trade.entry_time.tzinfo else trade.entry_time.replace(tzinfo=timezone.utc)
+        xt_utc = (trade.exit_time if trade.exit_time.tzinfo else trade.exit_time.replace(tzinfo=timezone.utc)) if trade.exit_time else et_utc
+        overlapping_real = [
+            c for c in real_candles
+            if (c.timestamp if c.timestamp.tzinfo else c.timestamp.replace(tzinfo=timezone.utc)) >= (et_utc - timedelta(days=2))
+            and (c.timestamp if c.timestamp.tzinfo else c.timestamp.replace(tzinfo=timezone.utc)) <= (xt_utc + timedelta(days=2))
+        ]
+        if overlapping_real:
+            data_source = "csv_upload" if overlapping_real[0].data_source.startswith("csv_upload") else overlapping_real[0].data_source
+            candles = overlapping_real
+        elif real_candles:
+            data_source = "csv_upload" if real_candles[0].data_source.startswith("csv_upload") else real_candles[0].data_source
+            candles = real_candles
+        else:
+            data_source = "synthetic_demo"
+            tf_min = {"1m": 1, "5m": 5, "15m": 15, "1h": 60, "4h": 240, "1d": 1440}.get(timeframe, 15)
+            start_dt = et_utc - timedelta(minutes=tf_min * 40)
+            candles = ensure_candles(
+                db,
+                symbol=f"REPLAY_{trade.symbol}_{trade.id[:6].upper()}",
+                timeframe=timeframe,
+                data_source="synthetic_demo",
+                count=140,
+                base_price=float(trade.entry_price),
+                start_dt=start_dt,
+                owner_user_id=user.id,
+            )
 
-    chart = [_candle_to_chart_dict(c) for c in candles]
+    def _safe_chart_dict(c) -> dict:
+        ts = c.timestamp if c.timestamp.tzinfo else c.timestamp.replace(tzinfo=timezone.utc)
+        return {
+            "time": int(ts.timestamp()),
+            "iso": ts.isoformat(),
+            "open": float(c.open),
+            "high": float(c.high),
+            "low": float(c.low),
+            "close": float(c.close),
+            "volume": float(c.volume),
+            "data_source": data_source,
+        }
+
+    chart = [_safe_chart_dict(c) for c in candles]
     markers = []
     if chart:
         # Individual execution-leg markers (scaling in & out!)

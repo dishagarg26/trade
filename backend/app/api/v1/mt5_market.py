@@ -1,16 +1,19 @@
-"""Phase 14 — Isolated MT5 Multi-Asset Market Data API.
+"""Phase 14 — Isolated MT5 Multi-Asset Market Data API (Hardened Pre-Production Edition).
 
-Security & Architectural Guarantees:
+Security, Isolation & Serverless Guarantees:
+- Full collision-free scoping by `(user_id, connection_id, broker_server, symbol)` across
+  `mt5_instruments`, `mt5_candles`, and `mt5_ticks` (ZERO 8-char UUID truncation!).
 - Completely decoupled from Phase 13 trade sync & financial reconciliation:
-  NO endpoint here writes to `trades`, `trade_executions`, `broker_deals`,
+  NO endpoint writes to `trades`, `trade_executions`, `broker_deals`,
   `account_transactions`, or `trading_accounts.current_balance`.
-- Bridge ingest endpoints require valid `X-Bridge-Key` AND strict Phase 13 MT5
-  `login` + `server` identity validation (`422` missing, `409` mismatch).
-- User read/control endpoints enforce strict `user.id` data isolation.
+- Neon storage & write protection:
+  - Live 1.5–2s quotes update Redis/memory cache immediately; DB `mt5_instruments`
+    writes are throttled to at most once every 30s per connection (~95% fewer DB writes!).
+  - Tick history pruned to max 5,000 ticks per `(user_id, connection_id, broker_server, symbol)`.
+  - Candle history pruned to max 10,000 bars per `(user_id, connection_id, broker_server, symbol, timeframe)`.
+- Mandatory Phase 13 MT5 `login` + `server` identity check (`422` missing, `409` mismatch).
 - Public synthetic sandbox accounts receive HTTP `403` on mutation/request endpoints.
-- Preserves exact broker symbol names, suffixes, contract sizes, currencies, and digits.
-- Never substitutes synthetic prices; explicitly labels `live`, `stale`, `disconnected`,
-  `partial`, or `unavailable`.
+- Never substitutes synthetic prices; explicitly labels `live`, `stale`, `disconnected`, or `unavailable`.
 """
 from __future__ import annotations
 
@@ -28,7 +31,7 @@ from app.api.v1.brokers import _find_connection_by_bridge_key, _validate_mt5_acc
 from app.core.cache import cache
 from app.core.database import get_db
 from app.core.deps import get_current_user, is_sandbox_demo_user
-from app.models.entities import BrokerConnection, MarketCandle, Mt5Instrument, Mt5Tick, User
+from app.models.entities import BrokerConnection, Mt5Candle, Mt5Instrument, Mt5Tick, User
 from app.services.market_data import detect_missing_candles, validate_ohlcv_bar
 from app.services.mt5_market_service import (
     MARKET_DATA_USAGE_NOTICE,
@@ -48,6 +51,9 @@ MAX_QUOTES_PER_BATCH = 100
 MAX_RATES_PER_BATCH = 2000
 MAX_TICKS_PER_BATCH = 2000
 MAX_PENDING_COMMANDS = 20
+DB_QUOTE_FLUSH_INTERVAL_SEC = 30
+MAX_TICKS_PER_SYMBOL = 5000
+MAX_CANDLES_PER_SERIES = 10000
 
 
 class Mt5IdentityBlock(BaseModel):
@@ -155,10 +161,12 @@ class Mt5HistoryRequestIn(BaseModel):
     end_date: Optional[datetime] = None
     count: int = Field(default=300, ge=10, le=2000)
     include_ticks: bool = False
+    connection_id: Optional[str] = None
 
 
 class Mt5WatchlistRequestIn(BaseModel):
     symbols: list[str] = Field(default_factory=list, max_length=40)
+    connection_id: Optional[str] = None
 
 
 def _forbid_sandbox_demo(user: User) -> None:
@@ -167,10 +175,6 @@ def _forbid_sandbox_demo(user: User) -> None:
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Public synthetic sandbox accounts cannot access live MT5 broker market data.",
         )
-
-
-def _user_mt5_source(user_id: str) -> str:
-    return f"mt5:{user_id[:8]}"
 
 
 def _find_user_mt5_conn(db: Session, user_id: str, connection_id: Optional[str] = None) -> Optional[BrokerConnection]:
@@ -183,13 +187,37 @@ def _find_user_mt5_conn(db: Session, user_id: str, connection_id: Optional[str] 
     return q.order_by(BrokerConnection.updated_at.desc()).first()
 
 
-def _serialize_instrument(row: Mt5Instrument, now: datetime) -> dict[str, Any]:
-    feed_state, age_sec = is_quote_stale(row.quote_time, now=now)
+def _serialize_instrument(row: Mt5Instrument, now: datetime, cached_quote: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     bid_f = float(row.bid) if row.bid is not None else None
     ask_f = float(row.ask) if row.ask is not None else None
+    last_f = float(row.last) if row.last is not None else None
+    spread_pts = row.spread_points
+    qdt = row.quote_time
+    mkt_open = row.market_open
+    vol_f = float(row.volume)
+
+    if cached_quote:
+        if cached_quote.get("bid") is not None:
+            bid_f = float(cached_quote["bid"])
+        if cached_quote.get("ask") is not None:
+            ask_f = float(cached_quote["ask"])
+        if cached_quote.get("last") is not None:
+            last_f = float(cached_quote["last"])
+        if cached_quote.get("spread_points") is not None:
+            spread_pts = int(cached_quote["spread_points"])
+        if cached_quote.get("market_open") is not None:
+            mkt_open = bool(cached_quote["market_open"])
+        if cached_quote.get("volume") is not None:
+            vol_f = float(cached_quote["volume"])
+        cq_dt = parse_utc_timestamp(cached_quote.get("quote_time"))
+        if cq_dt is not None:
+            qdt = cq_dt
+
+    feed_state, age_sec = is_quote_stale(qdt, now=now)
     spread_price = round(ask_f - bid_f, max(row.digits, 2)) if (bid_f is not None and ask_f is not None and ask_f >= bid_f) else None
     return {
         "id": row.id,
+        "connection_id": row.connection_id,
         "symbol": row.symbol,  # Exact broker symbol name + suffix preserved
         "description": row.description,
         "path": row.path,
@@ -206,16 +234,16 @@ def _serialize_instrument(row: Mt5Instrument, now: datetime) -> dict[str, Any]:
         "volume_min": float(row.volume_min),
         "volume_max": float(row.volume_max),
         "volume_step": float(row.volume_step),
-        "spread_points": row.spread_points,
+        "spread_points": spread_pts,
         "spread_price": spread_price,
         "trade_mode": row.trade_mode,
         "is_selected": row.is_selected,
-        "market_open": row.market_open and is_market_likely_open(row.asset_class, row.trade_mode, row.quote_time),
+        "market_open": bool(mkt_open) and is_market_likely_open(row.asset_class, row.trade_mode, qdt),
         "bid": bid_f,
         "ask": ask_f,
-        "last": float(row.last) if row.last is not None else None,
-        "volume": float(row.volume),
-        "quote_time": row.quote_time.isoformat() if row.quote_time else None,
+        "last": last_f,
+        "volume": vol_f,
+        "quote_time": qdt.isoformat() if qdt else None,
         "feed_state": feed_state,
         "quote_age_seconds": age_sec,
         "updated_at": row.updated_at.isoformat() if row.updated_at else None,
@@ -258,7 +286,11 @@ def ingest_mt5_symbols(
     existing_map = {
         r.symbol: r
         for r in db.query(Mt5Instrument)
-        .filter(Mt5Instrument.user_id == conn.user_id, Mt5Instrument.broker_server == server)
+        .filter(
+            Mt5Instrument.user_id == conn.user_id,
+            Mt5Instrument.connection_id == conn.id,
+            Mt5Instrument.broker_server == server,
+        )
         .all()
     }
     now = datetime.now(timezone.utc)
@@ -266,7 +298,7 @@ def ingest_mt5_symbols(
     updated = 0
 
     for item in payload.symbols:
-        sym = item.symbol.strip()  # NEVER strip suffixes or uppercase blindly
+        sym = item.symbol.strip()  # exact broker symbol + suffix preserved
         if not sym:
             continue
         ac = (item.asset_class or "").lower().strip() or classify_mt5_asset_class(sym, item.path, item.description)
@@ -341,7 +373,6 @@ def ingest_mt5_symbols(
             row.updated_at = now
             updated += 1
 
-    # Store discovery telemetry separately from Phase 13 trade sync status
     merged = dict(conn.settings_json or {})
     merged["market_symbols_updated_at"] = now.isoformat()
     merged["market_broker_server"] = server
@@ -349,7 +380,6 @@ def ingest_mt5_symbols(
         merged["market_agent_version"] = payload.agent_version[:32]
     conn.settings_json = merged
     db.commit()
-    cache.delete_prefix(f"mt5mkt:syms:{conn.user_id}:")
     return {"ok": True, "inserted": inserted, "updated": updated, "total": len(existing_map)}
 
 
@@ -360,70 +390,34 @@ def ingest_mt5_quotes(
     x_bridge_key: Optional[str] = Header(default=None, alias="X-Bridge-Key"),
     db: Session = Depends(get_db),
 ):
+    """High-frequency quote ingestion with cache-first storage (DB writes throttled to 30s)."""
     response.headers["Cache-Control"] = "no-store, private"
     conn = _verify_bridge_mt5(db, x_bridge_key, payload.account_metrics.model_dump())
-    _rate_limit_bridge(conn.id, "quotes", max_per_min=90)
+    _rate_limit_bridge(conn.id, "quotes", max_per_min=60)
 
     server = payload.account_metrics.server.strip()
     now = datetime.now(timezone.utc)
-    sym_names = [q.symbol.strip() for q in payload.quotes if q.symbol.strip()]
-    existing = {
-        r.symbol: r
-        for r in db.query(Mt5Instrument)
-        .filter(
-            Mt5Instrument.user_id == conn.user_id,
-            Mt5Instrument.broker_server == server,
-            Mt5Instrument.symbol.in_(sym_names),
-        )
-        .all()
-    } if sym_names else {}
 
-    updated = 0
+    # 1. Always update fast Redis/memory cache immediately (zero Neon DB write storm!)
+    q_cache_key = f"mt5mkt:q:{conn.id}"
+    cached_map: dict[str, Any] = dict(cache.get(q_cache_key) or {})
     for q in payload.quotes:
         sym = q.symbol.strip()
         if not sym:
             continue
         qdt = parse_utc_timestamp(q.quote_time) or now
-        bid_d = safe_pos_decimal(q.bid) if (q.bid is not None and q.bid > 0) else None
-        ask_d = safe_pos_decimal(q.ask) if (q.ask is not None and q.ask > 0) else None
-        last_d = safe_pos_decimal(q.last) if (q.last is not None and q.last > 0) else None
-        row = existing.get(sym)
-        if row is None:
-            row = Mt5Instrument(
-                user_id=conn.user_id,
-                connection_id=conn.id,
-                broker_server=server,
-                symbol=sym,
-                asset_class=classify_mt5_asset_class(sym),
-                is_selected=True,
-                bid=bid_d,
-                ask=ask_d,
-                last=last_d,
-                volume=safe_pos_decimal(q.volume, Decimal("0")) or Decimal("0"),
-                spread_points=max(0, int(q.spread_points or 0)),
-                market_open=bool(q.market_open) if q.market_open is not None else True,
-                quote_time=qdt,
-                updated_at=now,
-            )
-            db.add(row)
-            existing[sym] = row
-        else:
-            if bid_d is not None:
-                row.bid = bid_d
-            if ask_d is not None:
-                row.ask = ask_d
-            if last_d is not None:
-                row.last = last_d
-            if q.spread_points is not None:
-                row.spread_points = max(0, int(q.spread_points))
-            if q.market_open is not None:
-                row.market_open = bool(q.market_open)
-            row.volume = safe_pos_decimal(q.volume, row.volume) or row.volume
-            row.quote_time = qdt
-            row.updated_at = now
-        updated += 1
+        cached_map[sym] = {
+            "symbol": sym,
+            "bid": float(q.bid) if (q.bid is not None and q.bid > 0) else None,
+            "ask": float(q.ask) if (q.ask is not None and q.ask > 0) else None,
+            "last": float(q.last) if (q.last is not None and q.last > 0) else None,
+            "volume": float(q.volume or 0),
+            "spread_points": int(q.spread_points) if q.spread_points is not None else None,
+            "quote_time": qdt.isoformat(),
+            "market_open": bool(q.market_open) if q.market_open is not None else True,
+        }
+    cache.set(q_cache_key, cached_map, ttl_seconds=90)
 
-    # Store live broker-reported account snapshot strictly in market telemetry (NEVER modifies trading_accounts!)
     acct_snap = {
         "login": payload.account_metrics.login,
         "server": server,
@@ -438,16 +432,88 @@ def ingest_mt5_quotes(
         "open_positions": (payload.open_positions or [])[:50],
         "updated_at": now.isoformat(),
     }
-    merged = dict(conn.settings_json or {})
-    merged["market_last_quote_at"] = now.isoformat()
-    merged["market_broker_server"] = server
-    merged["market_account_snapshot"] = acct_snap
-    if payload.agent_version:
-        merged["market_agent_version"] = payload.agent_version[:32]
-    conn.settings_json = merged
-    db.commit()
-    cache.set(f"mt5mkt:acct:{conn.user_id}", acct_snap, ttl_seconds=60)
-    return {"ok": True, "updated": updated, "quote_server_time": now.isoformat()}
+    cache.set(f"mt5mkt:acct:{conn.id}", acct_snap, ttl_seconds=90)
+    cache.set(f"mt5mkt:lastq:{conn.id}", now.isoformat(), ttl_seconds=120)
+
+    # 2. Throttle PostgreSQL (Neon) writes to at most once every 30s per connection
+    flush_key = f"mt5mkt:dbflush:{conn.id}"
+    should_flush_db = cache.get(flush_key) is None
+    db_flushed = False
+    if should_flush_db:
+        sym_names = [q.symbol.strip() for q in payload.quotes if q.symbol.strip()]
+        existing = {
+            r.symbol: r
+            for r in db.query(Mt5Instrument)
+            .filter(
+                Mt5Instrument.user_id == conn.user_id,
+                Mt5Instrument.connection_id == conn.id,
+                Mt5Instrument.broker_server == server,
+                Mt5Instrument.symbol.in_(sym_names),
+            )
+            .all()
+        } if sym_names else {}
+
+        for q in payload.quotes:
+            sym = q.symbol.strip()
+            if not sym:
+                continue
+            qdt = parse_utc_timestamp(q.quote_time) or now
+            bid_d = safe_pos_decimal(q.bid) if (q.bid is not None and q.bid > 0) else None
+            ask_d = safe_pos_decimal(q.ask) if (q.ask is not None and q.ask > 0) else None
+            last_d = safe_pos_decimal(q.last) if (q.last is not None and q.last > 0) else None
+            row = existing.get(sym)
+            if row is None:
+                row = Mt5Instrument(
+                    user_id=conn.user_id,
+                    connection_id=conn.id,
+                    broker_server=server,
+                    symbol=sym,
+                    asset_class=classify_mt5_asset_class(sym),
+                    is_selected=True,
+                    bid=bid_d,
+                    ask=ask_d,
+                    last=last_d,
+                    volume=safe_pos_decimal(q.volume, Decimal("0")) or Decimal("0"),
+                    spread_points=max(0, int(q.spread_points or 0)),
+                    market_open=bool(q.market_open) if q.market_open is not None else True,
+                    quote_time=qdt,
+                    updated_at=now,
+                )
+                db.add(row)
+                existing[sym] = row
+            else:
+                if bid_d is not None:
+                    row.bid = bid_d
+                if ask_d is not None:
+                    row.ask = ask_d
+                if last_d is not None:
+                    row.last = last_d
+                if q.spread_points is not None:
+                    row.spread_points = max(0, int(q.spread_points))
+                if q.market_open is not None:
+                    row.market_open = bool(q.market_open)
+                row.volume = safe_pos_decimal(q.volume, row.volume) or row.volume
+                row.quote_time = qdt
+                row.updated_at = now
+
+        merged = dict(conn.settings_json or {})
+        merged["market_last_quote_at"] = now.isoformat()
+        merged["market_broker_server"] = server
+        merged["market_account_snapshot"] = acct_snap
+        if payload.agent_version:
+            merged["market_agent_version"] = payload.agent_version[:32]
+        conn.settings_json = merged
+        db.commit()
+        cache.set(flush_key, "1", ttl_seconds=DB_QUOTE_FLUSH_INTERVAL_SEC)
+        db_flushed = True
+
+    return {
+        "ok": True,
+        "updated": len(payload.quotes),
+        "db_flushed": db_flushed,
+        "cache_only": not db_flushed,
+        "quote_server_time": now.isoformat(),
+    }
 
 
 @router.post("/ingest/rates")
@@ -466,8 +532,8 @@ def ingest_mt5_rates(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
-    sym = payload.symbol.strip()  # preserve exact broker symbol name & suffix
-    data_source = _user_mt5_source(conn.user_id)
+    sym = payload.symbol.strip()
+    server = payload.account_metrics.server.strip()
     now = datetime.now(timezone.utc)
     inserted = 0
     updated = 0
@@ -475,12 +541,13 @@ def ingest_mt5_rates(
 
     existing_ts = {
         (c.timestamp if c.timestamp.tzinfo else c.timestamp.replace(tzinfo=timezone.utc)): c
-        for c in db.query(MarketCandle)
+        for c in db.query(Mt5Candle)
         .filter(
-            MarketCandle.symbol == sym,
-            MarketCandle.timeframe == canon_tf,
-            MarketCandle.data_source == data_source,
-            MarketCandle.owner_user_id == conn.user_id,
+            Mt5Candle.user_id == conn.user_id,
+            Mt5Candle.connection_id == conn.id,
+            Mt5Candle.broker_server == server,
+            Mt5Candle.symbol == sym,
+            Mt5Candle.timeframe == canon_tf,
         )
         .all()
     }
@@ -497,7 +564,10 @@ def ingest_mt5_rates(
             continue
         cur = existing_ts.get(ts)
         if cur is None:
-            obj = MarketCandle(
+            obj = Mt5Candle(
+                user_id=conn.user_id,
+                connection_id=conn.id,
+                broker_server=server,
                 symbol=sym,
                 timeframe=canon_tf,
                 timestamp=ts,
@@ -506,8 +576,7 @@ def ingest_mt5_rates(
                 low=Decimal(str(r.low)),
                 close=Decimal(str(r.close)),
                 volume=Decimal(str(vol)),
-                data_source=data_source,
-                owner_user_id=conn.user_id,
+                spread=max(0, int(r.spread or 0)),
             )
             db.add(obj)
             existing_ts[ts] = obj
@@ -518,9 +587,21 @@ def ingest_mt5_rates(
             cur.low = Decimal(str(r.low))
             cur.close = Decimal(str(r.close))
             cur.volume = Decimal(str(vol))
+            cur.spread = max(0, int(r.spread or 0))
             updated += 1
 
-    # Mark matching pending command fulfilled if provided
+    # Retention cap: keep max MAX_CANDLES_PER_SERIES newest bars per scoped series
+    if len(existing_ts) > MAX_CANDLES_PER_SERIES:
+        cutoff_ts = sorted(existing_ts.keys())[-MAX_CANDLES_PER_SERIES]
+        db.query(Mt5Candle).filter(
+            Mt5Candle.user_id == conn.user_id,
+            Mt5Candle.connection_id == conn.id,
+            Mt5Candle.broker_server == server,
+            Mt5Candle.symbol == sym,
+            Mt5Candle.timeframe == canon_tf,
+            Mt5Candle.timestamp < cutoff_ts,
+        ).delete(synchronize_session=False)
+
     if payload.request_id:
         merged = dict(conn.settings_json or {})
         reqs = list(merged.get("market_data_requests") or [])
@@ -533,7 +614,9 @@ def ingest_mt5_rates(
         "ok": True,
         "symbol": sym,
         "timeframe": canon_tf,
-        "data_source": data_source,
+        "connection_id": conn.id,
+        "broker_server": server,
+        "data_source": "mt5_broker",
         "inserted": inserted,
         "updated": updated,
         "rejected": rejected,
@@ -558,6 +641,7 @@ def ingest_mt5_ticks(
         for row in db.query(Mt5Tick.tick_time_msc)
         .filter(
             Mt5Tick.user_id == conn.user_id,
+            Mt5Tick.connection_id == conn.id,
             Mt5Tick.broker_server == server,
             Mt5Tick.symbol == sym,
         )
@@ -577,6 +661,7 @@ def ingest_mt5_ticks(
         ts = datetime.fromtimestamp(msc / 1000.0, tz=timezone.utc)
         db.add(Mt5Tick(
             user_id=conn.user_id,
+            connection_id=conn.id,
             broker_server=server,
             symbol=sym,
             tick_time_msc=msc,
@@ -588,6 +673,17 @@ def ingest_mt5_ticks(
             flags=int(t.flags or 0),
         ))
         inserted += 1
+
+    # Retention cap: protect Neon storage by keeping newest MAX_TICKS_PER_SYMBOL ticks per symbol
+    if len(existing_msc) > MAX_TICKS_PER_SYMBOL:
+        cutoff_msc = sorted(existing_msc)[-MAX_TICKS_PER_SYMBOL]
+        db.query(Mt5Tick).filter(
+            Mt5Tick.user_id == conn.user_id,
+            Mt5Tick.connection_id == conn.id,
+            Mt5Tick.broker_server == server,
+            Mt5Tick.symbol == sym,
+            Mt5Tick.tick_time_msc < cutoff_msc,
+        ).delete(synchronize_session=False)
 
     if payload.request_id:
         merged = dict(conn.settings_json or {})
@@ -605,7 +701,6 @@ def poll_mt5_market_commands(
     x_bridge_key: Optional[str] = Header(default=None, alias="X-Bridge-Key"),
     db: Session = Depends(get_db),
 ):
-    """Bridge Agent v4.0 polls pending watchlist subscriptions & on-demand history requests."""
     response.headers["Cache-Control"] = "no-store, private"
     conn = _find_connection_by_bridge_key(db, x_bridge_key)
     s = conn.settings_json or {}
@@ -618,44 +713,38 @@ def poll_mt5_market_commands(
 
 
 # ---------------------------------------------------------------------------
-# User-Authenticated Read & Control Endpoints (Strictly User-Isolated)
+# User-Authenticated Read & Control Endpoints (Full User/Conn/Server Isolation)
 # ---------------------------------------------------------------------------
 @router.get("/status")
 def get_mt5_market_status(
+    connection_id: Optional[str] = Query(default=None),
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     if is_sandbox_demo_user(user):
         return {
-            "connected": False,
-            "feed_state": "unavailable",
-            "broker_name": None,
-            "broker_server": None,
-            "instrument_count": 0,
-            "watchlist": [],
+            "connected": False, "feed_state": "unavailable", "broker_name": None,
+            "broker_server": None, "instrument_count": 0, "watchlist": [],
             "supported_timeframes": list(MT5_TIMEFRAMES.keys()),
-            "is_synthetic": False,
-            "usage_notice": MARKET_DATA_USAGE_NOTICE,
+            "is_synthetic": False, "usage_notice": MARKET_DATA_USAGE_NOTICE,
             "message": "Public synthetic sandbox accounts cannot connect to real MT5 broker feeds.",
         }
-    conn = _find_user_mt5_conn(db, user.id)
+    conn = _find_user_mt5_conn(db, user.id, connection_id=connection_id)
     if not conn:
         return {
-            "connected": False,
-            "feed_state": "unavailable",
-            "broker_name": None,
-            "broker_server": None,
-            "instrument_count": 0,
-            "watchlist": [],
+            "connected": False, "feed_state": "unavailable", "broker_name": None,
+            "broker_server": None, "instrument_count": 0, "watchlist": [],
             "supported_timeframes": list(MT5_TIMEFRAMES.keys()),
-            "is_synthetic": False,
-            "usage_notice": MARKET_DATA_USAGE_NOTICE,
+            "is_synthetic": False, "usage_notice": MARKET_DATA_USAGE_NOTICE,
             "message": "No MetaTrader 5 connection configured. Configure MT5 in Broker Integrations and run Bridge Agent v4.0.",
         }
     s = conn.settings_json or {}
-    last_q = parse_utc_timestamp(s.get("market_last_quote_at"))
+    last_q_iso = cache.get(f"mt5mkt:lastq:{conn.id}") or s.get("market_last_quote_at")
+    last_q = parse_utc_timestamp(last_q_iso)
     feed_state, age_sec = is_quote_stale(last_q)
-    inst_count = db.query(Mt5Instrument.id).filter(Mt5Instrument.user_id == user.id).count()
+    inst_count = db.query(Mt5Instrument.id).filter(
+        Mt5Instrument.user_id == user.id, Mt5Instrument.connection_id == conn.id
+    ).count()
     return {
         "connected": feed_state == "live",
         "feed_state": feed_state,
@@ -664,7 +753,7 @@ def get_mt5_market_status(
         "broker_name": conn.display_name,
         "broker_server": s.get("market_broker_server") or None,
         "market_agent_version": s.get("market_agent_version") or None,
-        "last_quote_at": s.get("market_last_quote_at") or None,
+        "last_quote_at": last_q_iso or None,
         "last_symbols_at": s.get("market_symbols_updated_at") or None,
         "last_rates_at": s.get("market_last_rates_at") or None,
         "instrument_count": inst_count,
@@ -687,6 +776,7 @@ def get_mt5_market_status(
 def list_mt5_symbols(
     q: str = Query(default="", max_length=64),
     asset_class: Optional[str] = Query(default=None),
+    connection_id: Optional[str] = Query(default=None),
     selected_only: bool = Query(default=False),
     limit: int = Query(default=100, ge=1, le=500),
     user: User = Depends(get_current_user),
@@ -694,7 +784,12 @@ def list_mt5_symbols(
 ):
     if is_sandbox_demo_user(user):
         return {"items": [], "total": 0, "is_synthetic": False, "feed_state": "unavailable"}
-    qry = db.query(Mt5Instrument).filter(Mt5Instrument.user_id == user.id)
+    conn = _find_user_mt5_conn(db, user.id, connection_id=connection_id)
+    if not conn:
+        return {"items": [], "total": 0, "is_synthetic": False, "feed_state": "unavailable"}
+    qry = db.query(Mt5Instrument).filter(
+        Mt5Instrument.user_id == user.id, Mt5Instrument.connection_id == conn.id
+    )
     if asset_class and asset_class != "all":
         qry = qry.filter(Mt5Instrument.asset_class == asset_class.lower().strip())
     if selected_only:
@@ -705,9 +800,11 @@ def list_mt5_symbols(
     total = qry.count()
     rows = qry.order_by(Mt5Instrument.is_selected.desc(), Mt5Instrument.symbol.asc()).limit(limit).all()
     now = datetime.now(timezone.utc)
+    cached_q = cache.get(f"mt5mkt:q:{conn.id}") or {}
     return {
-        "items": [_serialize_instrument(r, now) for r in rows],
+        "items": [_serialize_instrument(r, now, cached_q.get(r.symbol)) for r in rows],
         "total": total,
+        "connection_id": conn.id,
         "is_synthetic": False,
     }
 
@@ -715,15 +812,20 @@ def list_mt5_symbols(
 @router.get("/quotes")
 def get_mt5_quotes(
     symbols: Optional[str] = Query(default=None, description="Comma-separated exact broker symbols"),
+    connection_id: Optional[str] = Query(default=None),
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     if is_sandbox_demo_user(user):
         return {"feed_state": "unavailable", "quotes": [], "account_snapshot": None, "is_synthetic": False}
-    conn = _find_user_mt5_conn(db, user.id)
-    s = (conn.settings_json or {}) if conn else {}
+    conn = _find_user_mt5_conn(db, user.id, connection_id=connection_id)
+    if not conn:
+        return {"provider": "mt5_bridge", "feed_state": "unavailable", "quotes": [], "account_snapshot": None, "is_synthetic": False}
+    s = conn.settings_json or {}
     req_syms = [x.strip() for x in (symbols or "").split(",") if x.strip()]
-    qry = db.query(Mt5Instrument).filter(Mt5Instrument.user_id == user.id)
+    qry = db.query(Mt5Instrument).filter(
+        Mt5Instrument.user_id == user.id, Mt5Instrument.connection_id == conn.id
+    )
     if req_syms:
         qry = qry.filter(Mt5Instrument.symbol.in_(req_syms))
     else:
@@ -734,17 +836,20 @@ def get_mt5_quotes(
             qry = qry.filter(Mt5Instrument.is_selected.is_(True)).limit(30)
     rows = qry.order_by(Mt5Instrument.symbol.asc()).all()
     now = datetime.now(timezone.utc)
-    acct_snap = cache.get(f"mt5mkt:acct:{user.id}") or s.get("market_account_snapshot") or None
-    last_q = parse_utc_timestamp(s.get("market_last_quote_at"))
+    cached_q = cache.get(f"mt5mkt:q:{conn.id}") or {}
+    acct_snap = cache.get(f"mt5mkt:acct:{conn.id}") or s.get("market_account_snapshot") or None
+    last_q_iso = cache.get(f"mt5mkt:lastq:{conn.id}") or s.get("market_last_quote_at")
+    last_q = parse_utc_timestamp(last_q_iso)
     feed_state, age_sec = is_quote_stale(last_q, now=now)
     return {
         "provider": "mt5_bridge",
-        "broker_name": conn.display_name if conn else None,
+        "connection_id": conn.id,
+        "broker_name": conn.display_name,
         "broker_server": s.get("market_broker_server") or None,
         "feed_state": feed_state,
         "quote_age_seconds": age_sec,
         "is_synthetic": False,
-        "quotes": [_serialize_instrument(r, now) for r in rows],
+        "quotes": [_serialize_instrument(r, now, cached_q.get(r.symbol)) for r in rows],
         "account_snapshot": acct_snap,
         "updated_at": now.isoformat(),
     }
@@ -754,6 +859,7 @@ def get_mt5_quotes(
 def get_mt5_candles(
     symbol: str = Query(min_length=1, max_length=64),
     timeframe: str = Query(default="15m"),
+    connection_id: Optional[str] = Query(default=None),
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     limit: int = Query(default=300, ge=10, le=2000),
@@ -767,26 +873,28 @@ def get_mt5_candles(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
+    conn = _find_user_mt5_conn(db, user.id, connection_id=connection_id)
+    if not conn:
+        return {"provider": "mt5_bridge", "symbol": symbol.strip(), "timeframe": canon_tf, "status": "unavailable", "is_synthetic": False, "candles": []}
+
     sym = symbol.strip()
-    data_source = _user_mt5_source(user.id)
-    qry = db.query(MarketCandle).filter(
-        MarketCandle.symbol == sym,
-        MarketCandle.timeframe == canon_tf,
-        MarketCandle.data_source == data_source,
-        MarketCandle.owner_user_id == user.id,
+    qry = db.query(Mt5Candle).filter(
+        Mt5Candle.user_id == user.id,
+        Mt5Candle.connection_id == conn.id,
+        Mt5Candle.symbol == sym,
+        Mt5Candle.timeframe == canon_tf,
     )
     if date_from:
         df = parse_utc_timestamp(date_from)
         if df:
-            qry = qry.filter(MarketCandle.timestamp >= df)
+            qry = qry.filter(Mt5Candle.timestamp >= df)
     if date_to:
         dt_str = f"{date_to}T23:59:59+00:00" if len(date_to) == 10 else date_to
         dt = parse_utc_timestamp(dt_str)
         if dt:
-            qry = qry.filter(MarketCandle.timestamp <= dt)
+            qry = qry.filter(Mt5Candle.timestamp <= dt)
 
-    rows = qry.order_by(MarketCandle.timestamp.asc()).all()
-    rows = rows[-limit:]
+    rows = qry.order_by(Mt5Candle.timestamp.asc()).all()[-limit:]
     chart = [
         {
             "time": int((c.timestamp if c.timestamp.tzinfo else c.timestamp.replace(tzinfo=timezone.utc)).timestamp()),
@@ -796,18 +904,24 @@ def get_mt5_candles(
             "low": float(c.low),
             "close": float(c.close),
             "volume": float(c.volume),
+            "spread": c.spread,
             "data_source": "mt5_broker",
         }
         for c in rows
     ]
-    gaps = detect_missing_candles(chart, canon_tf) if canon_tf in ("1m", "5m", "15m", "1h", "4h", "1d") else []
-    inst = db.query(Mt5Instrument).filter(Mt5Instrument.user_id == user.id, Mt5Instrument.symbol == sym).first()
+    gaps = detect_missing_candles(chart, canon_tf)
+    inst = db.query(Mt5Instrument).filter(
+        Mt5Instrument.user_id == user.id,
+        Mt5Instrument.connection_id == conn.id,
+        Mt5Instrument.symbol == sym,
+    ).first()
     return {
         "provider": "mt5_bridge",
+        "connection_id": conn.id,
         "symbol": sym,
         "timeframe": canon_tf,
         "digits": inst.digits if inst else None,
-        "broker_server": inst.broker_server if inst else None,
+        "broker_server": inst.broker_server if inst else (conn.settings_json or {}).get("market_broker_server"),
         "data_source": "mt5_broker",
         "is_synthetic": False,
         "status": "available" if chart else "unavailable",
@@ -824,16 +938,20 @@ def get_mt5_candles(
 @router.get("/ticks")
 def get_mt5_ticks(
     symbol: str = Query(min_length=1, max_length=64),
+    connection_id: Optional[str] = Query(default=None),
     limit: int = Query(default=500, ge=10, le=2000),
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     if is_sandbox_demo_user(user):
         return {"symbol": symbol, "ticks": [], "status": "unavailable", "is_synthetic": False}
+    conn = _find_user_mt5_conn(db, user.id, connection_id=connection_id)
+    if not conn:
+        return {"symbol": symbol, "ticks": [], "status": "unavailable", "is_synthetic": False}
     sym = symbol.strip()
     rows = (
         db.query(Mt5Tick)
-        .filter(Mt5Tick.user_id == user.id, Mt5Tick.symbol == sym)
+        .filter(Mt5Tick.user_id == user.id, Mt5Tick.connection_id == conn.id, Mt5Tick.symbol == sym)
         .order_by(Mt5Tick.tick_time_msc.desc())
         .limit(limit)
         .all()
@@ -841,6 +959,7 @@ def get_mt5_ticks(
     rows.reverse()
     return {
         "provider": "mt5_bridge",
+        "connection_id": conn.id,
         "symbol": sym,
         "status": "available" if rows else "unavailable",
         "is_synthetic": False,
@@ -866,7 +985,7 @@ def request_mt5_history(
     db: Session = Depends(get_db),
 ):
     _forbid_sandbox_demo(user)
-    conn = _find_user_mt5_conn(db, user.id)
+    conn = _find_user_mt5_conn(db, user.id, connection_id=payload.connection_id)
     if not conn:
         raise HTTPException(status_code=404, detail="No MetaTrader 5 connection found.")
     try:
@@ -887,7 +1006,6 @@ def request_mt5_history(
     }
     merged = dict(conn.settings_json or {})
     reqs = list(merged.get("market_data_requests") or [])
-    # Deduplicate identical pending symbol+timeframe requests
     reqs = [q for q in reqs if not (q.get("symbol") == cmd["symbol"] and q.get("timeframe") == cmd["timeframe"])]
     reqs.append(cmd)
     merged["market_data_requests"] = reqs[-MAX_PENDING_COMMANDS:]
@@ -908,7 +1026,7 @@ def save_mt5_watchlist(
     db: Session = Depends(get_db),
 ):
     _forbid_sandbox_demo(user)
-    conn = _find_user_mt5_conn(db, user.id)
+    conn = _find_user_mt5_conn(db, user.id, connection_id=payload.connection_id)
     if not conn:
         raise HTTPException(status_code=404, detail="No MetaTrader 5 connection found.")
     cleaned = list(dict.fromkeys(s.strip() for s in payload.symbols if s.strip()))[:40]
