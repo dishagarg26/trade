@@ -56,10 +56,10 @@ export function TradeTargetWidget({ accountId }: { accountId?: string }) {
               <div className="flex items-center gap-2">
                 <span className="font-semibold text-sm">{t.title}</span>
                 <Badge variant="outline" className="text-[10px] capitalize">{t.data_scope}</Badge>
-                <Badge variant={t.status === "paused" ? "warn" : "outline"} className="text-[10px] capitalize">{t.status}</Badge>
+                <Badge variant={t.status === "completed" ? "profit" : t.status === "exceeded" ? "cyan" : t.status === "expired" ? "loss" : t.status === "paused" ? "warn" : "outline"} className="text-[10px] capitalize">{t.status}</Badge>
               </div>
               <span className="font-mono text-xs font-bold">
-                {t.completed_trades.toLocaleString()} / {t.target_count.toLocaleString()} ({t.progress_pct}%)
+                {t.completed_trades.toLocaleString()} / {t.target_count.toLocaleString()} ({t.raw_progress_pct ?? t.progress_pct}%)
               </span>
             </div>
 

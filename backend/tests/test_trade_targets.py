@@ -255,3 +255,113 @@ def test_holidays_trading_days_planner_lifecycle_and_isolation():
     # Deleting target does NOT delete historical trade!
     assert client.delete(f"/api/v1/targets/{t['id']}", headers=h_a).status_code == 200
     assert len(client.get("/api/v1/trades", headers=h_a).json()["items"]) == 1
+
+
+def test_2027_yearly_500_future_exclusion_reset_and_statuses():
+    h, uid = _register("tt_audit@example.com")
+    live_acct = _acct(h, "Audit Live", "live")
+    strat = client.post("/api/v1/strategies", headers=h, json={"name": "Scalp"}).json()
+    now_u = datetime.now(timezone.utc)
+    past_t = now_u - timedelta(minutes=10)
+    future_t = now_u + timedelta(hours=4)
+
+    # 1. Create 500-trade yearly target for 2027 with 2 holidays
+    t2027 = client.post("/api/v1/targets", headers=h, json={
+        "title": "2027 Yearly 500",
+        "target_count": 500,
+        "period_type": "yearly",
+        "start_date": "2027-01-01",
+        "end_date": "2027-12-31",
+        "data_scope": "live",
+        "trading_days_json": [0, 1, 2, 3, 4],
+        "holidays_json": ["2027-01-01", "2027-12-25"],  # 2027-12-25 is Sat; 2027-01-01 is Fri
+    }).json()
+    assert t2027["target_count"] == 500
+    assert t2027["total_trading_days"] == 260  # 261 weekdays in 2027 minus Fri Jan 1
+    assert t2027["remaining_trading_days"] == 260
+    assert t2027["required_pace_per_day"] == pytest.approx(500 / 260, abs=0.02)
+    assert len(t2027["calendar_days"]) == 365
+    assert t2027["status"] == "active"
+
+    # Insert 1 past-closed trade + 1 future-dated trade + 1 2027 future-dated trade directly in DB
+    db = _Session()
+    db.add_all([
+        Trade(
+            id=str(uuid.uuid4()), user_id=uid, account_id=live_acct, strategy_id=strat["id"],
+            external_id="mt5-audit-pos-1", symbol="EURUSD", direction="long", status="closed",
+            entry_time=past_t - timedelta(minutes=5), exit_time=past_t,
+            entry_price=Decimal("1.10"), exit_price=Decimal("1.11"), quantity=Decimal("1"),
+            gross_pnl=Decimal("10"), net_pnl=Decimal("9"),
+        ),
+        Trade(
+            id=str(uuid.uuid4()), user_id=uid, account_id=live_acct, strategy_id=strat["id"],
+            external_id="mt5-audit-pos-2", symbol="EURUSD", direction="long", status="closed",
+            entry_time=now_u, exit_time=future_t,  # future-dated today -> MUST BE EXCLUDED!
+            entry_price=Decimal("1.10"), exit_price=Decimal("1.12"), quantity=Decimal("1"),
+            gross_pnl=Decimal("20"), net_pnl=Decimal("19"),
+        ),
+        Trade(
+            id=str(uuid.uuid4()), user_id=uid, account_id=live_acct, strategy_id=strat["id"],
+            symbol="XAUUSD", direction="long", status="closed",
+            entry_time=datetime(2027, 1, 5, 10, 0, tzinfo=timezone.utc),
+            exit_time=datetime(2027, 1, 5, 11, 0, tzinfo=timezone.utc),
+            entry_price=Decimal("2600"), exit_price=Decimal("2610"), quantity=Decimal("1"),
+            gross_pnl=Decimal("100"), net_pnl=Decimal("98"),
+        ),
+    ])
+    db.commit()
+    db.close()
+
+    # Future-dated 2027 trade MUST NOT count as completed
+    t2027_chk = client.get(f"/api/v1/targets/{t2027['id']}", headers=h).json()
+    assert t2027_chk["completed_trades"] == 0
+    assert t2027_chk["remaining_trades"] == 500
+
+    # Active current-month target: only the 1 past-closed trade counts (NOT the future-dated one!)
+    today = date.today()
+    s_cur = (today - timedelta(days=5)).isoformat()
+    e_cur = (today + timedelta(days=5)).isoformat()
+    t_exact = client.post("/api/v1/targets", headers=h, json={
+        "title": "Completed 1", "target_count": 1, "period_type": "custom",
+        "start_date": s_cur, "end_date": e_cur, "data_scope": "live",
+    }).json()
+    assert t_exact["completed_trades"] == 1
+    assert t_exact["status"] == "completed"
+    assert t_exact["raw_progress_pct"] == 100.0
+
+    # Add a 2nd past-closed trade -> t_exact becomes EXCEEDED (2/1 = 200%, exceeded_by = 1)!
+    db = _Session()
+    db.add(Trade(
+        id=str(uuid.uuid4()), user_id=uid, account_id=live_acct, strategy_id=strat["id"],
+        external_id="mt5-audit-pos-3", symbol="GBPUSD", direction="short", status="closed",
+        entry_time=past_t - timedelta(minutes=8), exit_time=past_t - timedelta(minutes=2),
+        entry_price=Decimal("1.25"), exit_price=Decimal("1.24"), quantity=Decimal("1"),
+        gross_pnl=Decimal("10"), net_pnl=Decimal("9"),
+    ))
+    db.commit()
+    db.close()
+
+    t_exc = client.get(f"/api/v1/targets/{t_exact['id']}", headers=h).json()
+    assert t_exc["status"] == "exceeded"
+    assert t_exc["is_exceeded"] is True
+    assert t_exc["exceeded_by"] == 1
+    assert t_exc["raw_progress_pct"] == 200.0
+    assert t_exc["progress_pct"] == 100.0
+
+    # Expired target (ended in the past with 0 trades)
+    t_exp = client.post("/api/v1/targets", headers=h, json={
+        "title": "Past Expired", "target_count": 10, "period_type": "custom",
+        "start_date": "2026-01-01", "end_date": "2026-01-31", "data_scope": "live",
+    }).json()
+    assert t_exp["status"] == "expired"
+
+    # Status query filters work for virtual statuses exceeded & expired!
+    assert len(client.get("/api/v1/targets?status=exceeded", headers=h).json()["targets"]) == 1
+    assert len(client.get("/api/v1/targets?status=expired", headers=h).json()["targets"]) == 1
+
+    # Reset MUST immediately yield completed_trades == 0 (even with future-dated trades present!)
+    t_rst = client.post(f"/api/v1/targets/{t_exact['id']}/action", headers=h, json={"action": "reset"}).json()
+    assert t_rst["completed_trades"] == 0
+    assert t_rst["status"] == "active"
+    # All 4 trades remain safely in DB
+    assert client.get("/api/v1/trades", headers=h).json()["total"] == 4

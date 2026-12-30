@@ -192,6 +192,9 @@ def _collect_distinct_trade_dates(
 
     start_utc, _ = local_day_bounds_utc(eff_start, user_tz)
     _, end_utc = local_day_bounds_utc(eff_end, user_tz)
+    now_utc = datetime.now(timezone.utc)
+    # Never count future-dated trades as already completed
+    effective_end_utc = min(end_utc, now_utc)
     reset_utc = None
     if target.reset_at:
         reset_utc = target.reset_at if target.reset_at.tzinfo else target.reset_at.replace(tzinfo=timezone.utc)
@@ -214,9 +217,11 @@ def _collect_distinct_trade_dates(
             if not ev:
                 continue
             ev_u = ev if ev.tzinfo else ev.replace(tzinfo=timezone.utc)
-            if reset_utc and ev_u < reset_utc:
+            if ev_u > now_utc:
                 continue
-            if start_utc <= ev_u <= end_utc:
+            if reset_utc and ev_u <= reset_utc:
+                continue
+            if start_utc <= ev_u <= effective_end_utc:
                 seen_ids.add(st.id)
                 event_dates.append(to_local_dt(ev_u, user_tz).date())
         return event_dates
@@ -247,9 +252,11 @@ def _collect_distinct_trade_dates(
         if not ev:
             continue
         ev_u = ev if ev.tzinfo else ev.replace(tzinfo=timezone.utc)
-        if reset_utc and ev_u < reset_utc:
+        if ev_u > now_utc:
             continue
-        if start_utc <= ev_u <= end_utc:
+        if reset_utc and ev_u <= reset_utc:
+            continue
+        if start_utc <= ev_u <= effective_end_utc:
             seen_ids.add(t.id)
             event_dates.append(to_local_dt(ev_u, user_tz).date())
 
@@ -297,7 +304,10 @@ def _compute_target_payload(
     completed = len(trade_dates)
     total_target = int(target.target_count)
     remaining = max(0, total_target - completed)
-    progress_pct = round(min(100.0, (completed / total_target) * 100.0), 1) if total_target > 0 else 0.0
+    raw_progress_pct = round((completed / total_target) * 100.0, 1) if total_target > 0 else 0.0
+    progress_pct = round(min(100.0, raw_progress_pct), 1)
+    is_exceeded = completed > total_target
+    exceeded_by = max(0, completed - total_target)
 
     # Today / Weekly (ISO week Mon-Sun) / Monthly counts in user timezone
     today_iso = today.isoformat()
@@ -336,10 +346,15 @@ def _compute_target_payload(
     historical_pace = round(completed / max(1, elapsed_td), 2) if completed > 0 else 0.0
     est_completion = _estimate_completion(today, remaining, historical_pace, trading_days_set, holidays_set)
 
-    # Status auto-display (never mutates DB on GET)
+    # Status auto-display (never mutates DB on GET): active | completed | exceeded | expired | paused | archived
     eff_status = target.status
-    if eff_status == "active" and completed >= total_target:
-        eff_status = "completed"
+    if eff_status == "active":
+        if is_exceeded:
+            eff_status = "exceeded"
+        elif completed >= total_target:
+            eff_status = "completed"
+        elif today > eff_end:
+            eff_status = "expired"
 
     milestones = [
         {
@@ -360,6 +375,9 @@ def _compute_target_payload(
         "week_trades": week_trades,
         "month_trades": month_trades,
         "progress_pct": progress_pct,
+        "raw_progress_pct": raw_progress_pct,
+        "is_exceeded": is_exceeded,
+        "exceeded_by": exceeded_by,
         "period_type": target.period_type,
         "start_date": target.start_date.isoformat(),
         "end_date": target.end_date.isoformat(),
@@ -478,7 +496,7 @@ def list_targets(
     db: Session = Depends(get_db),
 ):
     q = db.query(TradeTarget).filter(TradeTarget.user_id == user.id)
-    if status_filter:
+    if status_filter and status_filter not in ("completed", "exceeded", "expired"):
         q = q.filter(TradeTarget.status == status_filter)
     if data_scope:
         q = q.filter(TradeTarget.data_scope == data_scope)
@@ -489,20 +507,23 @@ def list_targets(
     if symbol:
         q = q.filter(TradeTarget.symbol.ilike(symbol.strip()))
     rows = q.order_by(TradeTarget.created_at.desc()).all()
+    items = [
+        _compute_target_payload(
+            db, user, r, include_series=False,
+            override_account_id=account_id,
+            override_symbol=symbol,
+            override_strategy_id=strategy_id,
+            override_from=date_from,
+            override_to=date_to,
+        )
+        for r in rows
+    ]
+    if status_filter in ("completed", "exceeded", "expired"):
+        items = [it for it in items if it["status"] == status_filter]
     return {
         "presets": PRESET_COUNTS,
         "disclaimer": DISCLAIMER,
-        "targets": [
-            _compute_target_payload(
-                db, user, r, include_series=False,
-                override_account_id=account_id,
-                override_symbol=symbol,
-                override_strategy_id=strategy_id,
-                override_from=date_from,
-                override_to=date_to,
-            )
-            for r in rows
-        ],
+        "targets": items,
     }
 
 

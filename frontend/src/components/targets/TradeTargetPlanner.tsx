@@ -81,6 +81,15 @@ function periodBounds(periodType: string): { start: string; end: string } {
   return { start: toIso(now), end: toIso(new Date(y, m + 1, 0)) };
 }
 
+function statusVariant(st: string): "profit" | "cyan" | "loss" | "warn" | "outline" | "accent" {
+  if (st === "completed") return "profit";
+  if (st === "exceeded") return "cyan";
+  if (st === "expired") return "loss";
+  if (st === "paused") return "warn";
+  if (st === "active") return "accent";
+  return "outline";
+}
+
 function scopeBadge(scope: string) {
   if (scope === "live") return { label: "Real / Live", cls: "text-emerald-600 dark:text-emerald-400 border-emerald-500/40" };
   if (scope === "demo") return { label: "Demo / Paper", cls: "text-cyan-600 dark:text-cyan-400 border-cyan-500/40" };
@@ -331,6 +340,8 @@ export function TradeTargetPlanner() {
             <option value="active">Active</option>
             <option value="paused">Paused</option>
             <option value="completed">Completed</option>
+            <option value="exceeded">Exceeded</option>
+            <option value="expired">Expired</option>
             <option value="archived">Archived</option>
           </Select>
           <Select value={filterAccount} onChange={(e) => setFilterAccount(e.target.value)} className="h-8 text-xs">
@@ -419,7 +430,7 @@ export function TradeTargetPlanner() {
                     </div>
                     <div className="flex items-center gap-1 shrink-0">
                       <Badge variant="outline" className={cn("text-[9px]", sb.cls)}>{sb.label}</Badge>
-                      <Badge variant={t.status === "completed" ? "profit" : t.status === "paused" ? "warn" : "outline"} className="text-[9px] capitalize">
+                      <Badge variant={statusVariant(t.status)} className="text-[9px] capitalize">
                         {t.status}
                       </Badge>
                     </div>
@@ -432,7 +443,9 @@ export function TradeTargetPlanner() {
                   </div>
                   <div className="flex items-center justify-between text-[11px] font-mono">
                     <span className="font-bold">{t.completed_trades.toLocaleString()} / {t.target_count.toLocaleString()}</span>
-                    <span className="text-muted">{t.progress_pct}% · {t.remaining_trades.toLocaleString()} left</span>
+                    <span className="text-muted">
+                      {t.raw_progress_pct ?? t.progress_pct}% · {t.is_exceeded ? `+${t.exceeded_by} over` : `${t.remaining_trades.toLocaleString()} left`}
+                    </span>
                   </div>
                 </button>
               );
@@ -450,7 +463,7 @@ export function TradeTargetPlanner() {
                       <Badge variant="outline" className={scopeBadge(detail.data_scope).cls}>
                         {scopeBadge(detail.data_scope).label}
                       </Badge>
-                      <Badge variant={detail.status === "completed" ? "profit" : detail.status === "paused" ? "warn" : "accent"} className="capitalize">
+                      <Badge variant={statusVariant(detail.status)} className="capitalize">
                         {detail.status}
                       </Badge>
                       {detail.symbol && <Badge variant="outline" className="font-mono">{detail.symbol}</Badge>}
@@ -489,9 +502,11 @@ export function TradeTargetPlanner() {
                   <div className="space-y-2">
                     <div className="flex items-center justify-between text-xs font-mono">
                       <span className="font-bold text-sm">
-                        {detail.completed_trades.toLocaleString()} / {detail.target_count.toLocaleString()} trades ({detail.progress_pct}%)
+                        {detail.completed_trades.toLocaleString()} / {detail.target_count.toLocaleString()} trades ({detail.raw_progress_pct ?? detail.progress_pct}%)
                       </span>
-                      <span className="text-muted">Remaining: {detail.remaining_trades.toLocaleString()}</span>
+                      <span className="text-muted">
+                        {detail.is_exceeded ? `Exceeded by +${detail.exceeded_by.toLocaleString()}` : `Remaining: ${detail.remaining_trades.toLocaleString()}`}
+                      </span>
                     </div>
                     <div className="relative h-4 rounded-full bg-elevated overflow-hidden border border-border">
                       <div
