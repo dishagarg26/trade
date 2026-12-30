@@ -22,12 +22,12 @@ An original, full-stack, multi-asset trading journal, performance analytics, his
 | **Phase 9 Rollback Plan** | [docs/PHASE9_ROLLBACK_PLAN.md](docs/PHASE9_ROLLBACK_PLAN.md) |
 | **Feature Gap Matrix** | [docs/GAP_MATRIX.md](docs/GAP_MATRIX.md) |
 
-### Live Demo Workspace
-Anyone can register a private account at [`/register`](https://edgeledger-ruby.vercel.app/register), or explore immediately using the seeded synthetic demo account:
-- **Email:** `demo.verify@example.com`
-- **Password:** `DemoPassword123!`
+### Live Demo Workspace (Synthetic Data Only)
+Anyone can register a private account at [`/register`](https://edgeledger-ruby.vercel.app/register), or explore immediately using the isolated **synthetic-only** sandbox account (zero real broker connections):
+- **Email:** `sandbox.demo@edgeledger.app`
+- **Password:** `SandboxDemo!2026`
 
-> **Note:** Demo accounts and trades are flagged `is_synthetic_demo=true` and kept strictly isolated from real user accounts.
+> **Note:** Demo accounts and trades are flagged `is_synthetic_demo=true`, contain no real broker integrations, and are strictly isolated from private user workspaces.
 
 ---
 

@@ -22,7 +22,7 @@
 3. **Wait for Vercel Production Deployment** to reach `READY` (~60s). Zero destructive DB migrations are required (`bf228c7421fd` matches all ORM models).
 4. **Post-Deploy Smoke Test:**
    - `GET https://edgeledger-ruby.vercel.app/health` → confirm `{"status":"ok","database":"postgresql"}`
-   - Sign in as `demo.verify@example.com` and verify `/dashboard`, `/trades`, `/replay` (MFE/MAE), `/ai`, and `/accounts`.
+   - Sign in with the isolated synthetic demo account (`sandbox.demo@edgeledger.app`) and verify `/dashboard`, `/trades`, `/replay` (MFE/MAE), `/ai`, and `/accounts`.
    - Optionally call `POST /api/v1/accounts/{id}/reconcile/fix` on the two existing `[DEMO]` accounts to align the historical `$4.53`/`$5.56` open-trade cost offset in `current_balance` with realized-only accounting.
    - Verify `GET /api/v1/accounts/{id}/reconcile` reports `is_reconciled: true`.
 
