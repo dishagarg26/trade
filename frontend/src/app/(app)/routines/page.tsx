@@ -309,9 +309,9 @@ export default function DailyRoutinesPage() {
       {/* Tab Bar */}
       <div className="flex items-center gap-2 flex-wrap border-b border-border pb-2">
         {[
-          { id: "start", label: "Start My Day", icon: Sunrise, done: Boolean(rState?.start_my_day?.completed_at), activeCls: "text-cyan-400 border-cyan-400" },
-          { id: "report", label: "Daily Report Card", icon: FileBarChart2, done: Boolean(rState?.report_card?.completed_at), activeCls: "text-amber-400 border-amber-400" },
-          { id: "eod", label: "End-of-Day Review", icon: Moon, done: Boolean(rState?.eod_review?.completed_at), activeCls: "text-fuchsia-400 border-fuchsia-400" },
+          { id: "start", label: "Start My Day", icon: Sunrise, done: Boolean(rState?.start_my_day?.completed_at), activeCls: "text-cyan-600 dark:text-cyan-400 border-cyan-500" },
+          { id: "report", label: "Daily Report Card", icon: FileBarChart2, done: Boolean(rState?.report_card?.completed_at), activeCls: "text-amber-600 dark:text-amber-400 border-amber-500" },
+          { id: "eod", label: "End-of-Day Review", icon: Moon, done: Boolean(rState?.eod_review?.completed_at), activeCls: "text-fuchsia-600 dark:text-fuchsia-400 border-fuchsia-500" },
         ].map((t) => (
           <button
             key={t.id}
@@ -452,7 +452,7 @@ export default function DailyRoutinesPage() {
                       onClick={() => setReadinessMood(m)}
                       className={cn(
                         "px-2.5 py-1 rounded-full border text-[11px] transition-colors",
-                        readinessMood === m ? "bg-indigo-500/20 border-indigo-400 text-indigo-300" : "border-border text-muted hover:text-foreground"
+                        readinessMood === m ? "bg-indigo-500/20 border-indigo-400 text-indigo-700 dark:text-indigo-300" : "border-border text-muted hover:text-foreground"
                       )}
                     >
                       {m}
@@ -520,13 +520,14 @@ export default function DailyRoutinesPage() {
       ) : tab === "report" ? (
         <div className="space-y-4">
           {/* Auto-populated KPI strip from real persisted trades */}
-          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-7 gap-3">
             {[
               { l: "Net P&L", v: formatCurrency(auto?.net_pnl || 0, ccy, true), cls: pnlClass(auto?.net_pnl) },
               { l: "Gross P&L", v: formatCurrency(auto?.gross_pnl || 0, ccy, true), cls: pnlClass(auto?.gross_pnl) },
-              { l: "Trades (W/L)", v: `${auto?.trade_count || 0} (${auto?.wins || 0}/${auto?.losses || 0})` },
+              { l: "Trades (W/L)", v: `${auto?.trade_count || 0} (${auto?.wins || 0}/${auto?.losses || 0})${auto?.partial_trades ? ` · ${auto.partial_trades}p` : ""}` },
               { l: "Win Rate", v: `${auto?.win_rate || 0}%` },
-              { l: "Commissions & Fees", v: formatCurrency(auto?.commissions_and_fees || 0, ccy) },
+              { l: "Comm. & Fees", v: formatCurrency(auto?.commissions_and_fees || 0, ccy) },
+              { l: "Swap", v: formatCurrency(auto?.swap_charges || 0, ccy, true), cls: pnlClass(auto?.swap_charges) },
               { l: "Rule Adherence", v: auto?.rule_adherence_pct !== null && auto?.rule_adherence_pct !== undefined ? `${auto.rule_adherence_pct}%` : "—" },
             ].map((k) => (
               <Card key={k.l} className="p-3">
@@ -535,6 +536,13 @@ export default function DailyRoutinesPage() {
               </Card>
             ))}
           </div>
+          {auto && auto.closed_trades > 0 && (
+            <div className="flex items-center gap-2 text-[11px] text-muted">
+              <Badge variant={auto.pnl_reconciled ? "outline" : "warn"} className={auto.pnl_reconciled ? "text-emerald-600 dark:text-emerald-400 border-emerald-500/40" : ""}>
+                {auto.pnl_reconciled ? "Reconciled: Gross - Costs + Swap = Net" : `Reconciliation Δ ${formatCurrency(auto.pnl_reconciliation_diff, ccy, true)}`}
+              </Badge>
+            </div>
+          )}
 
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
             <Card className="lg:col-span-5">
@@ -717,7 +725,7 @@ export default function DailyRoutinesPage() {
                       onClick={() => toggleChip(eodMistakes, setEodMistakes, m)}
                       className={cn(
                         "px-2.5 py-1 rounded-full border text-[11px]",
-                        eodMistakes.includes(m) ? "bg-red-500/20 border-red-400 text-red-300" : "border-border text-muted hover:text-foreground"
+                        eodMistakes.includes(m) ? "bg-red-500/20 border-red-400 text-red-700 dark:text-red-300" : "border-border text-muted hover:text-foreground"
                       )}
                     >
                       {m}
@@ -754,7 +762,7 @@ export default function DailyRoutinesPage() {
                       onClick={() => toggleChip(eodEmotions, setEodEmotions, em)}
                       className={cn(
                         "px-2.5 py-1 rounded-full border text-[11px]",
-                        eodEmotions.includes(em) ? "bg-fuchsia-500/20 border-fuchsia-400 text-fuchsia-300" : "border-border text-muted hover:text-foreground"
+                        eodEmotions.includes(em) ? "bg-fuchsia-500/20 border-fuchsia-400 text-fuchsia-700 dark:text-fuchsia-300" : "border-border text-muted hover:text-foreground"
                       )}
                     >
                       {em}

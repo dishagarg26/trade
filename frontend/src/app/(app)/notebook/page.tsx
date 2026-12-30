@@ -47,6 +47,7 @@ export default function NotebookPage() {
   const [isFavorite, setIsFavorite] = useState(false);
   const [saveState, setSaveState] = useState<"idle" | "saving" | "saved">("idle");
   const dirtyRef = useRef(false);
+  const lastHydratedIdRef = useRef<string | null>(null);
 
   const { data: folders = [] } = useQuery({
     queryKey: ["notebook-folders"],
@@ -102,19 +103,24 @@ export default function NotebookPage() {
   }, [notes, activeId]);
 
   useEffect(() => {
-    if (activeNote) {
-      dirtyRef.current = false;
-      setTitle(activeNote.title);
-      setContent(activeNote.content || "");
-      setEntryType(activeNote.entry_type || "note");
-      setNoteFolderId(activeNote.folder_id || "");
-      setTradeId(activeNote.trade_id || "");
-      setTags(activeNote.tags_json || []);
-      setIsPinned(!!activeNote.is_pinned);
-      setIsFavorite(!!activeNote.is_favorite);
-      setSaveState("idle");
+    if (!activeNote) {
+      if (!activeId) lastHydratedIdRef.current = null;
+      return;
     }
-  }, [activeNote]);
+    // Only hydrate local editor fields when switching notes, never mid-edit on background refetch
+    if (lastHydratedIdRef.current === activeNote.id) return;
+    lastHydratedIdRef.current = activeNote.id;
+    dirtyRef.current = false;
+    setTitle(activeNote.title);
+    setContent(activeNote.content || "");
+    setEntryType(activeNote.entry_type || "note");
+    setNoteFolderId(activeNote.folder_id || "");
+    setTradeId(activeNote.trade_id || "");
+    setTags(activeNote.tags_json || []);
+    setIsPinned(!!activeNote.is_pinned);
+    setIsFavorite(!!activeNote.is_favorite);
+    setSaveState("idle");
+  }, [activeNote, activeId]);
 
   const addFolderMut = useMutation({
     mutationFn: () =>

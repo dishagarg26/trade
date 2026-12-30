@@ -119,7 +119,7 @@ export default function CalendarPage() {
                     </div>
                   )}
                   {(hasHabits || anyRoutine) && (
-                    <div className="flex items-center justify-between mt-1.5 pt-1 border-t border-border/40 text-[9px] font-mono">
+                    <div className="flex items-center justify-between mt-1.5 pt-1 border-t border-border text-[9px] font-mono">
                       <div className="flex items-center gap-0.5">
                         {d.has_start_routine && <span title="Start My Day done" className="px-1 rounded bg-cyan-500/20 text-cyan-400">S</span>}
                         {d.has_report_card && <span title="Report Card done" className="px-1 rounded bg-amber-500/20 text-amber-400">R</span>}

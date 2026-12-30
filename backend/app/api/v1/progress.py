@@ -71,10 +71,65 @@ def _serialize_habit(h: TradingHabit) -> dict:
     }
 
 
-def _compute_streak(completed_dates: set[date], anchor: date) -> tuple[int, int]:
-    """Return `(current_streak, best_streak)` over calendar days."""
+def _compute_streak(completed_dates: set[date], anchor: date, frequency: str = "daily") -> tuple[int, int]:
+    """Return `(current_streak, best_streak)` honoring daily, weekdays, or weekly frequency."""
     if not completed_dates:
         return 0, 0
+
+    if frequency == "weekly":
+        weeks = sorted({d.isocalendar()[:2] for d in completed_dates})
+        # Convert (iso_year, iso_week) to Monday date for exact week-delta math
+        week_mondays = [date.fromisocalendar(y, w, 1) for y, w in weeks]
+        week_set = set(week_mondays)
+        cur_mon = date.fromisocalendar(anchor.isocalendar()[0], anchor.isocalendar()[1], 1)
+        if cur_mon not in week_set and (cur_mon - timedelta(days=7)) in week_set:
+            cur_mon -= timedelta(days=7)
+        cur = 0
+        while cur_mon in week_set:
+            cur += 1
+            cur_mon -= timedelta(days=7)
+        best = 1
+        run = 1
+        for i in range(1, len(week_mondays)):
+            if (week_mondays[i] - week_mondays[i - 1]).days == 7:
+                run += 1
+                if run > best:
+                    best = run
+            else:
+                run = 1
+        return cur, best
+
+    if frequency == "weekdays":
+        def _prev_weekday(d: date) -> date:
+            nd = d - timedelta(days=1)
+            while nd.weekday() >= 5:
+                nd -= timedelta(days=1)
+            return nd
+
+        wd_dates = sorted({d for d in completed_dates if d.weekday() < 5})
+        if not wd_dates:
+            return 0, 0
+        wd_set = set(wd_dates)
+        d = anchor
+        while d.weekday() >= 5:
+            d -= timedelta(days=1)
+        if d not in wd_set and _prev_weekday(d) in wd_set:
+            d = _prev_weekday(d)
+        cur = 0
+        while d in wd_set:
+            cur += 1
+            d = _prev_weekday(d)
+        best = 1
+        run = 1
+        for i in range(1, len(wd_dates)):
+            if _prev_weekday(wd_dates[i]) == wd_dates[i - 1]:
+                run += 1
+                if run > best:
+                    best = run
+            else:
+                run = 1
+        return cur, best
+
     cur = 0
     d = anchor
     if d not in completed_dates and (d - timedelta(days=1)) in completed_dates:
@@ -94,6 +149,45 @@ def _compute_streak(completed_dates: set[date], anchor: date) -> tuple[int, int]
         else:
             run = 1
     return cur, best
+
+
+def _expected_occurrences(period_days: list[date], frequency: str) -> int:
+    if not period_days:
+        return 1
+    if frequency == "weekly":
+        return max(1, len({d.isocalendar()[:2] for d in period_days}))
+    if frequency == "weekdays":
+        return max(1, sum(1 for d in period_days if d.weekday() < 5))
+    return len(period_days)
+
+
+def _compute_day_discipline(
+    d: date,
+    habits: list[TradingHabit],
+    done_ids: set[str],
+    routine: Optional[DailyRoutine],
+) -> Optional[int]:
+    """Unified discipline score (manual override OR 50% weighted habits + 20% Start + 15% Report + 15% EOD)."""
+    if routine and routine.discipline_score is not None:
+        return int(routine.discipline_score)
+    total_habits = len(habits)
+    if not total_habits and not routine:
+        return None
+    score = 0.0
+    if total_habits > 0:
+        total_w = sum(h.weight for h in habits) or total_habits
+        done_w = sum(h.weight for h in habits if h.id in done_ids)
+        score += (done_w / total_w) * 50.0
+    elif routine and (routine.start_completed_at or routine.eod_completed_at):
+        score += 50.0
+    if routine:
+        if routine.start_completed_at:
+            score += 20.0
+        if routine.report_completed_at:
+            score += 15.0
+        if routine.eod_completed_at:
+            score += 15.0
+    return int(round(min(100.0, score)))
 
 
 @router.get("/habits")
@@ -192,11 +286,13 @@ def get_progress_tracker(
         .order_by(TradingHabit.sort_order.asc(), TradingHabit.created_at.asc())
         .all()
     )
-    # Load last 90 days for streaks + completion calendar heatmap
+    # Load last 90 days (+ end of ISO week for weekly habits!) for streaks + heatmap
     hist_start = min(start_d, anchor - timedelta(days=89))
+    iso_week_end = anchor + timedelta(days=(6 - anchor.weekday()))
+    hist_end = max(end_d, anchor, iso_week_end)
     logs = (
         db.query(HabitLog)
-        .filter(HabitLog.user_id == user.id, HabitLog.log_date >= hist_start, HabitLog.log_date <= max(end_d, anchor))
+        .filter(HabitLog.user_id == user.id, HabitLog.log_date >= hist_start, HabitLog.log_date <= hist_end)
         .all()
     )
     by_habit_dates: dict[str, set[date]] = defaultdict(set)
@@ -214,48 +310,40 @@ def get_progress_tracker(
     )
     routine_map = {r.routine_date: r for r in routines}
 
-    # Build period items + per-habit streak
+    # Build period items + per-habit streak (respecting daily/weekdays/weekly frequency!)
     habit_items = []
     period_days = [start_d + timedelta(days=i) for i in range((end_d - start_d).days + 1)]
+    total_done_period = 0
+    total_expected_period = 0
     for h in habits:
-        cur_s, best_s = _compute_streak(by_habit_dates[h.id], anchor)
-        done_in_period = sum(1 for d in period_days if d in by_habit_dates[h.id])
-        expected_in_period = (
-            1 if period == "daily"
-            else sum(1 for d in period_days if (h.frequency != "weekdays" or d.weekday() < 5))
-        )
+        cur_s, best_s = _compute_streak(by_habit_dates[h.id], anchor, h.frequency)
+        if h.frequency == "weekly":
+            done_weeks = len({d.isocalendar()[:2] for d in period_days if d in by_habit_dates[h.id]})
+            expected_in_period = _expected_occurrences(period_days, "weekly")
+            done_in_period = done_weeks
+        else:
+            done_in_period = sum(
+                1 for d in period_days if d in by_habit_dates[h.id] and (h.frequency != "weekdays" or d.weekday() < 5)
+            )
+            expected_in_period = _expected_occurrences(period_days, h.frequency)
+        if period == "daily" and h.frequency == "weekly":
+            expected_in_period = 1
+        total_done_period += min(done_in_period, expected_in_period)
+        total_expected_period += expected_in_period
         habit_items.append({
             **_serialize_habit(h),
             "completed_today": anchor in by_habit_dates[h.id],
             "completed_in_period": done_in_period,
-            "expected_in_period": max(1, expected_in_period) if h.frequency != "weekly" else 1,
+            "expected_in_period": expected_in_period,
             "completion_rate": round(min(100.0, done_in_period / max(1, expected_in_period) * 100), 1),
             "current_streak": cur_s,
             "best_streak": best_s,
+            "streak_unit": "w" if h.frequency == "weekly" else "d",
         })
 
-    # Compute discipline score for anchor day (weighted: habits 50%, start routine 20%, report card 15%, EOD 15%)
+    # Compute discipline score for any day via unified helper
     def _day_discipline(d: date) -> Optional[int]:
-        r = routine_map.get(d)
-        if r and r.discipline_score is not None:
-            return int(r.discipline_score)
-        if not total_habits and not r:
-            return None
-        score = 0.0
-        if total_habits > 0:
-            total_w = sum(h.weight for h in habits) or total_habits
-            done_w = sum(h.weight for h in habits if h.id in by_day_done[d])
-            score += (done_w / total_w) * 50.0
-        else:
-            score += 50.0 if (r and (r.start_completed_at or r.eod_completed_at)) else 0.0
-        if r:
-            if r.start_completed_at:
-                score += 20.0
-            if r.report_completed_at:
-                score += 15.0
-            if r.eod_completed_at:
-                score += 15.0
-        return int(round(min(100.0, score)))
+        return _compute_day_discipline(d, habits, by_day_done.get(d, set()), routine_map.get(d))
 
     # Overall consistency streak (days with >=50% habits done OR any routine completed)
     consistent_days: set[date] = set()
@@ -288,6 +376,8 @@ def get_progress_tracker(
         })
 
     done_today = len(by_day_done.get(anchor, set()))
+    daily_pct = round((done_today / total_habits) * 100, 1) if total_habits else 0.0
+    period_pct = round(min(100.0, (total_done_period / total_expected_period) * 100), 1) if total_expected_period else 0.0
     return {
         "period": period,
         "date": anchor.isoformat(),
@@ -295,7 +385,10 @@ def get_progress_tracker(
         "range_end": end_d.isoformat(),
         "total_habits": total_habits,
         "completed_today": done_today,
-        "daily_completion_pct": round((done_today / total_habits) * 100, 1) if total_habits else 0.0,
+        "daily_completion_pct": daily_pct,
+        "period_completion_pct": period_pct,
+        "completed_in_period": total_done_period,
+        "expected_in_period": total_expected_period,
         "discipline_score": _day_discipline(anchor),
         "consistency_streak": consistency_streak,
         "best_consistency_streak": best_consistency,
@@ -359,12 +452,27 @@ def get_progress_analytics(
             if str(m).strip():
                 mistake_counts[str(m).strip()] += 1
 
-    # Habit consistency
+    # Habit consistency (frequency-aware expected occurrences)
     habits = db.query(TradingHabit).filter(TradingHabit.user_id == user.id, TradingHabit.is_active.is_(True)).all()
     logs = db.query(HabitLog).filter(HabitLog.user_id == user.id, HabitLog.log_date >= start_d, HabitLog.log_date <= anchor, HabitLog.completed.is_(True)).all()
-    habit_done_by_day: dict[date, int] = defaultdict(int)
+    habit_done_by_day: dict[date, set[str]] = defaultdict(set)
+    by_habit_logs: dict[str, set[date]] = defaultdict(set)
     for lg in logs:
-        habit_done_by_day[lg.log_date] += 1
+        habit_done_by_day[lg.log_date].add(lg.habit_id)
+        by_habit_logs[lg.habit_id].add(lg.log_date)
+    all_window_days = [start_d + timedelta(days=i) for i in range(days)]
+    exp_total = 0
+    done_total = 0
+    for h in habits:
+        exp_h = _expected_occurrences(all_window_days, h.frequency)
+        exp_total += exp_h
+        if h.frequency == "weekly":
+            done_total += min(exp_h, len({d.isocalendar()[:2] for d in all_window_days if d in by_habit_logs[h.id]}))
+        else:
+            done_total += min(
+                exp_h,
+                sum(1 for d in all_window_days if d in by_habit_logs[h.id] and (h.frequency != "weekdays" or d.weekday() < 5)),
+            )
 
     # Rule adherence vs profitability buckets
     buckets = {
@@ -404,14 +512,15 @@ def get_progress_analytics(
         if is_win:
             monthly[mk]["wins"] += 1
 
-    # Discipline trend series (real routines + habit completion)
+    # Discipline trend series (unified scoring matching /tracker!)
     routine_map = {r.routine_date: r for r in routines}
     discipline_trend = []
     for i in range(days):
         d = start_d + timedelta(days=i)
         r = routine_map.get(d)
-        h_pct = round(habit_done_by_day.get(d, 0) / len(habits) * 100, 1) if habits else None
-        disc = r.discipline_score if (r and r.discipline_score is not None) else (int(round(h_pct)) if h_pct is not None else None)
+        done_ids = habit_done_by_day.get(d, set())
+        h_pct = round(len(done_ids) / len(habits) * 100, 1) if habits else None
+        disc = _compute_day_discipline(d, habits, done_ids, r)
         if disc is not None or r is not None:
             iso_y, iso_w, _ = d.isocalendar()
             wk = f"{iso_y}-W{iso_w:02d}"
@@ -464,7 +573,7 @@ def get_progress_analytics(
             for name, v in buckets.items()
         ],
         "habit_consistency_pct": (
-            round(len(logs) / max(1, len(habits) * days) * 100, 1) if habits else 0.0
+            round(min(100.0, done_total / exp_total * 100), 1) if exp_total else 0.0
         ),
         "weekly_summaries": _summarize(weekly)[-12:],
         "monthly_summaries": _summarize(monthly)[-12:],

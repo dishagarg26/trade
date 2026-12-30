@@ -286,11 +286,15 @@ export default function ProgressPage() {
                 <span>Completion ({period})</span>
                 <Check className="h-3.5 w-3.5 text-emerald-400" />
               </div>
-              <div className="text-2xl font-bold font-mono mt-1 text-emerald-400">
-                {tracker ? `${tracker.daily_completion_pct}%` : "—"}
+              <div className="text-2xl font-bold font-mono mt-1 text-emerald-500 dark:text-emerald-400">
+                {tracker ? `${period === "daily" ? tracker.daily_completion_pct : tracker.period_completion_pct}%` : "—"}
               </div>
               <div className="text-[10px] text-muted mt-0.5">
-                {tracker ? `${tracker.completed_today} / ${tracker.total_habits} habits on ${anchorDate}` : "Loading…"}
+                {tracker
+                  ? period === "daily"
+                    ? `${tracker.completed_today} / ${tracker.total_habits} habits on ${anchorDate}`
+                    : `${tracker.completed_in_period} / ${tracker.expected_in_period} check-ins (${period})`
+                  : "Loading…"}
               </div>
             </Card>
             <Card className="p-3.5">
@@ -382,8 +386,8 @@ export default function ProgressPage() {
                           <span className="font-mono shrink-0">
                             {h.completed_in_period}/{h.expected_in_period} ({h.completion_rate}%)
                           </span>
-                          <span className="inline-flex items-center gap-0.5 text-amber-400 font-mono shrink-0">
-                            <Flame className="h-3 w-3" /> {h.current_streak}d (best {h.best_streak}d)
+                          <span className="inline-flex items-center gap-0.5 text-amber-600 dark:text-amber-400 font-mono shrink-0">
+                            <Flame className="h-3 w-3" /> {h.current_streak}{h.streak_unit || "d"} (best {h.best_streak}{h.streak_unit || "d"})
                           </span>
                         </div>
                       </div>

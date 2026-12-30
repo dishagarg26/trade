@@ -22,6 +22,37 @@ class FolderCreate(BaseModel):
     color: str = "#6366F1"
 
 
+class FolderUpdate(BaseModel):
+    name: Optional[str] = None
+    parent_id: Optional[str] = None
+    color: Optional[str] = None
+
+
+def _ensure_no_folder_cycle(db: Session, user_id: str, folder_id: str, candidate_parent_id: Optional[str]) -> None:
+    if not candidate_parent_id:
+        return
+    if candidate_parent_id == folder_id:
+        raise HTTPException(status_code=400, detail="A folder cannot be its own parent.")
+    cur_id = candidate_parent_id
+    visited: set[str] = {folder_id}
+    depth = 0
+    while cur_id:
+        if cur_id in visited:
+            raise HTTPException(status_code=400, detail="Circular folder hierarchy is not allowed.")
+        visited.add(cur_id)
+        node = (
+            db.query(NotebookFolder)
+            .filter(NotebookFolder.id == cur_id, NotebookFolder.user_id == user_id)
+            .first()
+        )
+        if not node:
+            raise HTTPException(status_code=404, detail="Parent folder not found.")
+        cur_id = node.parent_id
+        depth += 1
+        if depth > 64:
+            raise HTTPException(status_code=400, detail="Folder nesting depth limit exceeded.")
+
+
 class NoteCreate(BaseModel):
     title: str = "Untitled Note"
     content: str = ""
@@ -92,6 +123,25 @@ def create_folder(payload: FolderCreate, user: User = Depends(get_current_user),
             raise HTTPException(status_code=404, detail="Parent folder not found.")
     folder = NotebookFolder(user_id=user.id, name=payload.name.strip(), parent_id=payload.parent_id, color=payload.color)
     db.add(folder)
+    db.commit()
+    db.refresh(folder)
+    return {"id": folder.id, "parent_id": folder.parent_id, "name": folder.name, "color": folder.color}
+
+
+@router.patch("/folders/{folder_id}")
+def update_folder(folder_id: str, payload: FolderUpdate, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    folder = db.query(NotebookFolder).filter(NotebookFolder.id == folder_id, NotebookFolder.user_id == user.id).first()
+    if not folder:
+        raise HTTPException(status_code=404, detail="Folder not found.")
+    data = payload.model_dump(exclude_unset=True)
+    if "parent_id" in data:
+        new_parent = data["parent_id"] or None
+        _ensure_no_folder_cycle(db, user.id, folder.id, new_parent)
+        folder.parent_id = new_parent
+    if "name" in data and data["name"] is not None:
+        folder.name = data["name"].strip() or folder.name
+    if "color" in data and data["color"] is not None:
+        folder.color = data["color"]
     db.commit()
     db.refresh(folder)
     return {"id": folder.id, "parent_id": folder.parent_id, "name": folder.name, "color": folder.color}

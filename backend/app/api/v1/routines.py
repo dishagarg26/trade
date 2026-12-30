@@ -176,6 +176,7 @@ def get_daily_routine(
             day_trades.append(t)
 
     closed = [t for t in day_trades if t.status in ("closed", "partial")]
+    partial_count = sum(1 for t in closed if t.status == "partial")
     converted_pnls = [
         (t, float(convert_to_base_currency(to_decimal(t.net_pnl), acct_ccy_map.get(t.account_id, reporting_ccy), reporting_ccy)))
         for t in closed
@@ -185,10 +186,43 @@ def get_daily_routine(
         sum(float(convert_to_base_currency(to_decimal(t.gross_pnl), acct_ccy_map.get(t.account_id, reporting_ccy), reporting_ccy)) for t in closed),
         2,
     )
-    commissions = round(
-        sum(float(convert_to_base_currency(abs(to_decimal(t.commissions)) + abs(to_decimal(t.fees)), acct_ccy_map.get(t.account_id, reporting_ccy), reporting_ccy)) for t in closed),
+    comm_only = round(
+        sum(float(convert_to_base_currency(abs(to_decimal(t.commissions)), acct_ccy_map.get(t.account_id, reporting_ccy), reporting_ccy)) for t in closed),
         2,
     )
+    fees_only = round(
+        sum(float(convert_to_base_currency(abs(to_decimal(t.fees)), acct_ccy_map.get(t.account_id, reporting_ccy), reporting_ccy)) for t in closed),
+        2,
+    )
+    # MT5 sign convention: negative swap = paid cost, positive swap = credit
+    swap_total = round(
+        sum(float(convert_to_base_currency(to_decimal(t.swap_charges), acct_ccy_map.get(t.account_id, reporting_ccy), reporting_ccy)) for t in closed),
+        2,
+    )
+    commissions = round(comm_only + fees_only, 2)
+    # Exact per-trade reconciliation handles BOTH MT5 canonical (gross - comm - fee + swap)
+    # and manual/CSV trades (gross - (comm + fee + swap) * closed_ratio for partial closes).
+    expected_net_dec = Decimal("0")
+    for t in closed:
+        src_ccy = acct_ccy_map.get(t.account_id, reporting_ccy)
+        g = to_decimal(t.gross_pnl)
+        c_raw = to_decimal(t.commissions)
+        f_raw = to_decimal(t.fees)
+        s_raw = to_decimal(t.swap_charges)
+        is_mt5_canon = bool(t.external_id and "-pos-" in t.external_id)
+        if is_mt5_canon:
+            exp_t = g - abs(c_raw) - abs(f_raw) + s_raw
+        else:
+            qty = to_decimal(t.quantity)
+            open_q = to_decimal(t.open_quantity) if t.open_quantity is not None else Decimal("0")
+            if t.status == "partial" and qty > Decimal("0") and open_q > Decimal("0"):
+                exp_t = g - (c_raw + f_raw + s_raw) * ((qty - open_q) / qty)
+            else:
+                exp_t = g - (c_raw + f_raw + s_raw)
+        expected_net_dec += convert_to_base_currency(exp_t, src_ccy, reporting_ccy)
+    expected_net = round(float(expected_net_dec), 2)
+    total_trading_costs = round(gross_pnl - net_pnl, 2)
+    recon_diff = round(net_pnl - expected_net, 2)
     wins = sum(1 for _, p in converted_pnls if p > 0.01)
     losses = sum(1 for _, p in converted_pnls if p < -0.01)
     durations = [int(t.holding_duration_seconds) for t in closed if t.holding_duration_seconds is not None]
@@ -233,12 +267,19 @@ def get_daily_routine(
         "auto_metrics": {
             "trade_count": len(day_trades),
             "closed_trades": len(closed),
+            "partial_trades": partial_count,
             "wins": wins,
             "losses": losses,
             "win_rate": round(wins / len(closed) * 100, 1) if closed else 0.0,
             "gross_pnl": gross_pnl,
             "net_pnl": net_pnl,
+            "commissions": comm_only,
+            "fees": fees_only,
+            "swap_charges": swap_total,
             "commissions_and_fees": commissions,
+            "total_trading_costs": total_trading_costs,
+            "pnl_reconciliation_diff": recon_diff,
+            "pnl_reconciled": abs(recon_diff) <= 0.02,
             "total_duration_seconds": total_dur,
             "avg_duration_seconds": avg_dur,
             "rule_adherence_pct": adherence_pct,

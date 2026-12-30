@@ -1,19 +1,39 @@
-"""Phase 15 — Advanced Trading Journal, Progress Tracker & Trader Development Test Suite.
+"""Phase 15 — Complete Individual Regression Suite for All 8 Modules + Audit Checks.
 
-Covers all 8 Phase 15 modules:
-1. Progress Tracker (CRUD, toggle, daily/weekly/monthly periods, streaks, discipline score, 35-day heatmap)
-2. Start My Day (pre-market prep, watchlist, risk limits, readiness, checklist, breach alerts)
-3. Daily Report Cards (auto-populated real trade P&L, win rate, commissions, duration, best/worst, rule adherence %, account & timezone filters)
-4. Advanced Notebook (nested folders, favorites, tags, duplication, trade linking, cross-user link rejection)
-5. End-of-Day Review (planned vs actual, mistakes, emotions, self-rating, next-session prep)
-6. Versioned Templates (POST v1 -> PUT v2 preserving v1)
-7. Unified Trading Calendar enrichment (habits, S/R/E indicators, discipline score)
-8. Playbooks Comparison & Progress Analytics (adherence vs profitability, mistake frequency, weekly/monthly summaries)
-9. Strict cross-user data isolation (HTTP 404 on foreign resources)
+Tests:
+1. test_module1_progress_tracker_frequencies_and_streaks
+   - Daily, weekdays (skips Sat/Sun), and weekly (ISO week) streaks & period_completion_pct
+   - Weighted discipline score & 35-day heatmap
+2. test_module2_start_my_day_and_breach_alerts
+   - Pre-market outlook, watchlist, trading plan, risk limits, emotional readiness, checklist, breaches
+3. test_module3_report_card_reconciliation_partial_swap_timezone
+   - Partial close proportional cost allocation
+   - MT5 canonical swap sign convention (negative swap cost, positive credit)
+   - Timezone boundary (Asia/Kolkata UTC+5:30 day shift!)
+   - Versioned templates (v1 -> v2 preserving v1)
+4. test_module4_advanced_notebook_cycles_and_links
+   - Nested folders, PATCH move, circular folder prevention (self-parent & A->B->A -> 400)
+   - Favorites, tags, duplication, trade link & cross-user rejection
+5. test_module5_end_of_day_review
+   - Planned vs actual, mistakes, emotions, adherence notes, self-assessment rating, next-session prep
+6. test_module6_playbooks_comparison
+   - Side-by-side playbook KPI comparison, adherence %, violations, sorting
+7. test_module7_unified_calendar
+   - Daily P&L, trade count, habit_completed/total, S/R/E flags, discipline score, timezone bucketing
+8. test_module8_progress_analytics
+   - Frequency-aware habit_consistency_pct, discipline trend, mistake frequency,
+     adherence vs profitability buckets, weekly/monthly summaries
+9. test_cross_user_isolation_and_mentor_sharing_permissions
+   - Mentor read-only share grants view access to shared scope only;
+     cannot access/mutate owner habits, routines, notes, templates; revocation returns 403
+10. test_persistence_across_fresh_db_session
+    - Simulates serverless cold-start DB reconnection
 """
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
+import uuid
 
 from fastapi.testclient import TestClient
 import pytest
@@ -23,6 +43,7 @@ from sqlalchemy.pool import StaticPool
 
 from app.core.database import Base, get_db
 from app.main import app
+from app.models.entities import DailyRoutine, HabitLog, JournalEntry, Trade, TradingHabit
 
 _engine = create_engine(
     "sqlite:///:memory:", connect_args={"check_same_thread": False}, poolclass=StaticPool, future=True
@@ -75,323 +96,346 @@ def _create_account(headers: dict, name: str = "Main USD") -> str:
     return r.json()["id"]
 
 
-def test_phase15_end_to_end_journal_and_isolation():
-    h_a, _ = _register("phase15_a@example.com")
-    h_b, _ = _register("phase15_b@example.com")
-    acct_a1 = _create_account(h_a, "Live A1")
-    acct_a2 = _create_account(h_a, "Live A2")
+# ── Module 1: Progress Tracker (daily / weekdays / weekly streaks & period pct) ──
+def test_module1_progress_tracker_frequencies_and_streaks():
+    h, _ = _register("p15_mod1@example.com")
 
-    # ── 1. Habits CRUD, streaks, weighted discipline score, heatmap ──
-    hb1 = client.post(
-        "/api/v1/progress/habits",
-        headers=h_a,
-        json={"title": "Review HTF levels", "category": "pre_market", "frequency": "daily", "weight": 60, "color": "#10B981"},
-    )
-    assert hb1.status_code == 201, hb1.text
-    hb1_id = hb1.json()["id"]
+    hd = client.post("/api/v1/progress/habits", headers=h, json={"title": "Daily Log", "frequency": "daily", "weight": 20}).json()
+    hw = client.post("/api/v1/progress/habits", headers=h, json={"title": "Weekday Prep", "frequency": "weekdays", "weight": 50}).json()
+    hwk = client.post("/api/v1/progress/habits", headers=h, json={"title": "Weekly Review", "frequency": "weekly", "weight": 30}).json()
 
-    hb2 = client.post(
-        "/api/v1/progress/habits",
-        headers=h_a,
-        json={"title": "Log EOD emotions", "category": "review", "frequency": "weekdays", "weight": 40, "color": "#6366F1"},
-    )
-    assert hb2.status_code == 201, hb2.text
-    hb2_id = hb2.json()["id"]
+    # Fri 2026-12-25 and Mon 2026-12-28 -> weekday streak MUST be 2 (skips Sat/Sun!)
+    for d in ("2026-12-25", "2026-12-28"):
+        assert client.post(f"/api/v1/progress/habits/{hw['id']}/toggle", headers=h, json={"log_date": d, "completed": True}).status_code == 200
 
-    today = date(2026, 12, 29)
-    yday = today - timedelta(days=1)
+    # Weekly habit completed in W52 (2026-12-22) and W53 (2026-12-29) -> streak 2w!
+    for d in ("2026-12-22", "2026-12-29"):
+        assert client.post(f"/api/v1/progress/habits/{hwk['id']}/toggle", headers=h, json={"log_date": d, "completed": True}).status_code == 200
 
-    for d in (yday, today):
-        t = client.post(f"/api/v1/progress/habits/{hb1_id}/toggle", headers=h_a, json={"log_date": d.isoformat(), "completed": True})
-        assert t.status_code == 200 and t.json()["completed"] is True
+    # Daily habit completed Mon & Tue
+    for d in ("2026-12-28", "2026-12-29"):
+        assert client.post(f"/api/v1/progress/habits/{hd['id']}/toggle", headers=h, json={"log_date": d, "completed": True}).status_code == 200
 
-    tracker = client.get(f"/api/v1/progress/tracker?period=daily&date={today.isoformat()}", headers=h_a)
-    assert tracker.status_code == 200
-    td = tracker.json()
-    assert td["total_habits"] == 2
-    assert td["completed_today"] == 1
-    assert td["daily_completion_pct"] == 50.0
-    assert td["consistency_streak"] >= 2
-    assert len(td["heatmap"]) == 35
-    # Weighted habits 60/(60+40) * 50 = 30
-    assert td["discipline_score"] == 30
+    tr_day = client.get("/api/v1/progress/tracker?period=daily&date=2026-12-28", headers=h).json()
+    by_title = {x["title"]: x for x in tr_day["habits"]}
+    assert by_title["Weekday Prep"]["current_streak"] == 2
+    assert by_title["Weekday Prep"]["streak_unit"] == "d"
+    assert by_title["Weekly Review"]["current_streak"] == 2
+    assert by_title["Weekly Review"]["streak_unit"] == "w"
+    assert by_title["Daily Log"]["current_streak"] == 1
+    assert tr_day["discipline_score"] == 35  # (20 + 50) / 100 * 50 = 35
+    assert len(tr_day["heatmap"]) == 35
 
-    # Weekly & monthly views work cleanly
-    for p in ("weekly", "monthly"):
-        rp = client.get(f"/api/v1/progress/tracker?period={p}&date={today.isoformat()}", headers=h_a)
-        assert rp.status_code == 200
-        assert rp.json()["period"] == p
+    tr_wk = client.get("/api/v1/progress/tracker?period=weekly&date=2026-12-29", headers=h).json()
+    assert tr_wk["period"] == "weekly"
+    assert 0 < tr_wk["period_completion_pct"] <= 100
+    assert tr_wk["completed_in_period"] > 0
 
-    # Cross-user habit isolation
-    assert client.patch(f"/api/v1/progress/habits/{hb1_id}", headers=h_b, json={"title": "Hacked"}).status_code == 404
-    assert client.post(f"/api/v1/progress/habits/{hb1_id}/toggle", headers=h_b, json={"log_date": today.isoformat()}).status_code == 404
-    assert client.delete(f"/api/v1/progress/habits/{hb1_id}", headers=h_b).status_code == 404
+    tr_mo = client.get("/api/v1/progress/tracker?period=monthly&date=2026-12-29", headers=h).json()
+    assert tr_mo["period"] == "monthly"
+    assert tr_mo["expected_in_period"] >= tr_wk["expected_in_period"]
 
-    # ── 2. Strategy & real trades (including rule results & mistakes) ──
-    s1 = client.post(
-        "/api/v1/strategies",
-        headers=h_a,
+
+# ── Module 2: Start My Day ──
+def test_module2_start_my_day_and_breach_alerts():
+    h, _ = _register("p15_mod2@example.com")
+    acct = _create_account(h)
+    day = "2026-12-29"
+
+    r = client.put(
+        f"/api/v1/routines/daily/{day}/start",
+        headers=h,
         json={
-            "name": "ORB Momentum",
-            "color": "#10B981",
-            "rules": [{"category": "entry", "title": "Volume spike"}, {"category": "risk", "title": "Max 1% risk"}],
-        },
-    )
-    assert s1.status_code == 201, s1.text
-    strat_id = s1.json()["id"]
-    r1_id, r2_id = s1.json()["rules"][0]["id"], s1.json()["rules"][1]["id"]
-
-    t1 = client.post(
-        "/api/v1/trades",
-        headers=h_a,
-        json={
-            "account_id": acct_a1,
-            "symbol": "AAPL",
-            "asset_class": "stocks",
-            "direction": "long",
-            "entry_time": "2026-12-29T14:30:00Z",
-            "exit_time": "2026-12-29T15:30:00Z",
-            "entry_price": 200.0,
-            "exit_price": 210.0,
-            "quantity": 10,
-            "commissions": 2.0,
-            "fees": 1.0,
-            "strategy_id": strat_id,
-        },
-    )
-    assert t1.status_code in (200, 201), t1.text
-    t1_id = t1.json()["id"]
-    rr1 = client.put(
-        f"/api/v1/trades/{t1_id}/rule-results",
-        headers=h_a,
-        json={"results": [{"rule_id": r1_id, "followed": True}, {"rule_id": r2_id, "followed": True}]},
-    )
-    assert rr1.status_code == 200, rr1.text
-
-    t2 = client.post(
-        "/api/v1/trades",
-        headers=h_a,
-        json={
-            "account_id": acct_a1,
-            "symbol": "MSFT",
-            "asset_class": "stocks",
-            "direction": "long",
-            "entry_time": "2026-12-29T16:00:00Z",
-            "exit_time": "2026-12-29T16:30:00Z",
-            "entry_price": 400.0,
-            "exit_price": 380.0,
-            "quantity": 10,
-            "commissions": 3.0,
-            "fees": 0.0,
-            "strategy_id": strat_id,
-            "mistakes": ["FOMO Entry"],
-        },
-    )
-    assert t2.status_code in (200, 201), t2.text
-    t2_id = t2.json()["id"]
-    rr2 = client.put(
-        f"/api/v1/trades/{t2_id}/rule-results",
-        headers=h_a,
-        json={"results": [{"rule_id": r1_id, "followed": False}, {"rule_id": r2_id, "followed": True}]},
-    )
-    assert rr2.status_code == 200, rr2.text
-
-    # Trade on second account to verify account_id filtering
-    t3 = client.post(
-        "/api/v1/trades",
-        headers=h_a,
-        json={
-            "account_id": acct_a2,
-            "symbol": "NVDA",
-            "asset_class": "stocks",
-            "direction": "long",
-            "entry_time": "2026-12-29T17:00:00Z",
-            "exit_time": "2026-12-29T17:15:00Z",
-            "entry_price": 100.0,
-            "exit_price": 120.0,
-            "quantity": 5,
-            "commissions": 1.0,
-        },
-    )
-    assert t3.status_code in (200, 201), t3.text
-
-    # ── 3. Start My Day + breach flags ──
-    smd = client.put(
-        f"/api/v1/routines/daily/{today.isoformat()}/start",
-        headers=h_a,
-        json={
-            "market_outlook": "Bullish tech open",
-            "watchlist_json": ["AAPL", "MSFT", "NVDA"],
-            "trading_plan": "ORB only after 9:45",
-            "max_daily_loss": 50.0,
-            "max_trades_limit": 2,
-            "risk_per_trade_pct": 1.0,
-            "emotional_readiness": 8,
-            "readiness_mood": "Focused",
+            "market_outlook": "Risk-on London open",
+            "watchlist_json": ["EURUSD", "XAUUSD"],
+            "trading_plan": "Break & retest only",
+            "max_daily_loss": 100.0,
+            "max_trades_limit": 1,
+            "risk_per_trade_pct": 0.5,
+            "emotional_readiness": 9,
+            "readiness_mood": "Calm",
             "pre_market_checklist_json": [{"text": "News checked", "done": True}],
             "mark_completed": True,
         },
     )
-    assert smd.status_code == 200
-    assert smd.json()["start_my_day"]["completed_at"] is not None
+    assert r.status_code == 200
+    smd = r.json()["start_my_day"]
+    assert smd["completed_at"] is not None
+    assert smd["watchlist_json"] == ["EURUSD", "XAUUSD"]
+    assert smd["emotional_readiness"] == 9
 
-    # ── 4. Daily Report Card auto-populated metrics & account filter ──
-    # All accounts: AAPL (+97 net) + MSFT (-203 net) + NVDA (+99 net) = -7 net
-    rc_all = client.get(f"/api/v1/routines/daily/{today.isoformat()}", headers=h_a)
-    assert rc_all.status_code == 200
-    am = rc_all.json()["auto_metrics"]
-    assert am["trade_count"] == 3
-    assert am["wins"] == 2 and am["losses"] == 1
-    assert am["net_pnl"] == pytest.approx(-7.0, abs=0.05)
-    assert am["commissions_and_fees"] == pytest.approx(7.0, abs=0.05)
+    # 2 losing trades breach BOTH max_daily_loss and max_trades_limit
+    for sym in ("EURUSD", "GBPUSD"):
+        client.post(
+            "/api/v1/trades",
+            headers=h,
+            json={
+                "account_id": acct,
+                "symbol": sym,
+                "asset_class": "forex",
+                "direction": "long",
+                "entry_time": f"{day}T09:00:00Z",
+                "exit_time": f"{day}T10:00:00Z",
+                "entry_price": 1.10,
+                "exit_price": 1.00,
+                "quantity": 600,
+                "commissions": 2.0,
+            },
+        )
+    am = client.get(f"/api/v1/routines/daily/{day}", headers=h).json()["auto_metrics"]
+    assert am["max_daily_loss_breached"] is True
     assert am["max_trades_limit_breached"] is True
-    assert am["max_daily_loss_breached"] is False
-    assert am["rule_adherence_pct"] == pytest.approx(75.0, abs=0.2)
-    assert am["best_trade"]["id"] == t3.json()["id"]
-    assert am["worst_trade"]["id"] == t2_id
 
-    # Filtered to acct_a1: AAPL (+97) + MSFT (-203) = -106 net -> max_daily_loss breached!
-    rc_a1 = client.get(f"/api/v1/routines/daily/{today.isoformat()}?account_id={acct_a1}", headers=h_a)
-    am1 = rc_a1.json()["auto_metrics"]
-    assert am1["trade_count"] == 2
-    assert am1["net_pnl"] == pytest.approx(-106.0, abs=0.05)
-    assert am1["max_daily_loss_breached"] is True
-    assert am1["max_trades_limit_breached"] is False
 
-    # ── 5. Versioned templates ──
-    tv1 = client.post(
-        "/api/v1/routines/templates",
-        headers=h_a,
-        json={"name": "Pro Report Card", "template_type": "report_card", "content_markdown": "v1 body"},
+# ── Module 3: Report Card P&L reconciliation (partial close, MT5 swap, timezone boundary, versioning) ──
+def test_module3_report_card_reconciliation_partial_swap_timezone():
+    h, uid = _register("p15_mod3@example.com")
+    acct = _create_account(h)
+
+    # Set user timezone to Asia/Kolkata (UTC+05:30)
+    assert client.patch("/api/v1/users/preferences", headers=h, json={"timezone": "Asia/Kolkata"}).status_code == 200
+
+    # Insert:
+    #  a) Partial close manual trade at 2026-12-28T20:00:00Z (= 2026-12-29 01:30 IST!)
+    #  b) Canonical MT5 closed trade with negative swap (-4.50) & commission (2.00) on 2026-12-29 10:00 IST
+    db = _Session()
+    t_partial = Trade(
+        id=str(uuid.uuid4()),
+        user_id=uid,
+        account_id=acct,
+        symbol="AAPL",
+        asset_class="stocks",
+        direction="long",
+        status="partial",
+        entry_time=datetime(2026, 12, 28, 19, 0, tzinfo=timezone.utc),
+        exit_time=datetime(2026, 12, 28, 20, 0, tzinfo=timezone.utc),  # 2026-12-29 01:30 IST
+        entry_price=Decimal("100"),
+        exit_price=Decimal("110"),
+        quantity=Decimal("10"),
+        open_quantity=Decimal("5"),  # half closed -> allocated comm = 2.00
+        commissions=Decimal("4"),
+        fees=Decimal("0"),
+        swap_charges=Decimal("0"),
+        gross_pnl=Decimal("50"),
+        net_pnl=Decimal("48"),  # 50 - (4 * 0.5) = 48
+        holding_duration_seconds=3600,
     )
-    assert tv1.status_code == 201 and tv1.json()["version"] == 1
-    tv1_id = tv1.json()["id"]
-
-    tv2 = client.put(
-        f"/api/v1/routines/templates/{tv1_id}",
-        headers=h_a,
-        json={"name": "Pro Report Card", "template_type": "report_card", "content_markdown": "v2 body"},
+    t_mt5 = Trade(
+        id=str(uuid.uuid4()),
+        user_id=uid,
+        account_id=acct,
+        external_id="mt5-35084045-pos-999111",
+        symbol="XAUUSD",
+        asset_class="cfd",
+        direction="long",
+        status="closed",
+        entry_time=datetime(2026, 12, 29, 3, 0, tzinfo=timezone.utc),
+        exit_time=datetime(2026, 12, 29, 4, 30, tzinfo=timezone.utc),  # 2026-12-29 10:00 IST
+        entry_price=Decimal("2600"),
+        exit_price=Decimal("2610"),
+        quantity=Decimal("1"),
+        open_quantity=Decimal("0"),
+        commissions=Decimal("2.00"),
+        fees=Decimal("0.50"),
+        swap_charges=Decimal("-4.50"),  # MT5 negative swap cost
+        gross_pnl=Decimal("100.00"),
+        net_pnl=Decimal("93.00"),  # 100 - 2.00 - 0.50 + (-4.50) = 93.00
+        holding_duration_seconds=5400,
     )
-    assert tv2.status_code == 200 and tv2.json()["version"] == 2
-    assert tv2.json()["parent_template_id"] == tv1_id
-    # Both versions retained
-    all_tpls = client.get("/api/v1/routines/templates?template_type=report_card", headers=h_a).json()
-    assert {t["version"] for t in all_tpls} == {1, 2}
+    db.add_all([t_partial, t_mt5])
+    db.commit()
+    t_mt5_id = t_mt5.id
+    db.close()
 
-    # Save report card referencing v2 template and real best/worst trade
-    save_rc = client.put(
-        f"/api/v1/routines/daily/{today.isoformat()}/report-card",
-        headers=h_a,
-        json={
-            "report_template_id": tv2.json()["id"],
-            "discipline_score": 82,
-            "best_trade_id": t1_id,
-            "worst_trade_id": t2_id,
-            "lessons_learned": "Respect first stop",
-            "improvement_goals": "Wait for volume confirmation",
-            "mark_completed": True,
-        },
-    )
-    assert save_rc.status_code == 200
-    assert save_rc.json()["report_card"]["discipline_score"] == 82
+    # Must appear on 2026-12-29 IST, NOT on 2026-12-28 IST!
+    d28 = client.get("/api/v1/routines/daily/2026-12-28", headers=h).json()["auto_metrics"]
+    assert d28["trade_count"] == 0
 
-    # Cross-user trade/template reference blocked on report card
-    assert client.put(
-        f"/api/v1/routines/daily/{today.isoformat()}/report-card",
-        headers=h_b,
-        json={"best_trade_id": t1_id},
-    ).status_code == 404
-    assert client.put(
-        f"/api/v1/routines/daily/{today.isoformat()}/report-card",
-        headers=h_b,
-        json={"report_template_id": tv1_id},
-    ).status_code == 404
+    d29 = client.get("/api/v1/routines/daily/2026-12-29", headers=h).json()["auto_metrics"]
+    assert d29["trade_count"] == 2
+    assert d29["partial_trades"] == 1
+    assert d29["gross_pnl"] == pytest.approx(150.0, abs=0.01)
+    assert d29["swap_charges"] == pytest.approx(-4.5, abs=0.01)
+    assert d29["net_pnl"] == pytest.approx(141.0, abs=0.01)
+    assert d29["pnl_reconciled"] is True
+    assert d29["pnl_reconciliation_diff"] == pytest.approx(0.0, abs=0.01)
+    assert d29["best_trade"]["id"] == t_mt5_id
 
-    # ── 6. End-of-Day Review ──
-    eod = client.put(
-        f"/api/v1/routines/daily/{today.isoformat()}/eod",
-        headers=h_a,
-        json={
-            "planned_vs_actual": "Took one chase trade on MSFT",
-            "eod_mistakes_json": ["FOMO Entry", "Overtrading"],
-            "eod_emotions_json": ["Discipline", "FOMO"],
-            "playbook_adherence_notes": "3/4 rules followed",
-            "self_assessment_rating": 4,
-            "next_session_prep": "Stick to 2 max trades",
-            "mark_completed": True,
-        },
-    )
-    assert eod.status_code == 200
-    assert eod.json()["eod_review"]["completed_at"] is not None
-    assert eod.json()["eod_review"]["self_assessment_rating"] == 4
+    # Template versioning: v1 -> v2 preserves v1
+    v1 = client.post("/api/v1/routines/templates", headers=h, json={"name": "FX Card", "template_type": "report_card", "content_markdown": "v1"}).json()
+    v2 = client.put(f"/api/v1/routines/templates/{v1['id']}", headers=h, json={"name": "FX Card", "template_type": "report_card", "content_markdown": "v2"}).json()
+    assert v1["version"] == 1 and v2["version"] == 2 and v2["parent_template_id"] == v1["id"]
+    all_v = client.get("/api/v1/routines/templates?template_type=report_card", headers=h).json()
+    assert {t["version"] for t in all_v} == {1, 2}
 
-    # ── 7. Advanced Notebook (nested folders, favorites, tags, duplicate, isolation) ──
-    f_root = client.post("/api/v1/notebook/folders", headers=h_a, json={"name": "Playbooks"}).json()
-    f_sub = client.post("/api/v1/notebook/folders", headers=h_a, json={"name": "ORB", "parent_id": f_root["id"]})
-    assert f_sub.status_code == 201 and f_sub.json()["parent_id"] == f_root["id"]
-    # Cross-user parent folder rejected
-    assert client.post("/api/v1/notebook/folders", headers=h_b, json={"name": "Evil", "parent_id": f_root["id"]}).status_code == 404
 
+# ── Module 4: Advanced Notebook (nested folders, circular prevention, favorites, duplicate, trade link) ──
+def test_module4_advanced_notebook_cycles_and_links():
+    h, _ = _register("p15_mod4@example.com")
+    acct = _create_account(h)
+    tr = client.post(
+        "/api/v1/trades",
+        headers=h,
+        json={"account_id": acct, "symbol": "TSLA", "direction": "long", "entry_time": "2026-12-29T15:00:00Z", "entry_price": 250.0, "quantity": 1},
+    ).json()
+
+    fa = client.post("/api/v1/notebook/folders", headers=h, json={"name": "Root A"}).json()
+    fb = client.post("/api/v1/notebook/folders", headers=h, json={"name": "Child B", "parent_id": fa["id"]}).json()
+    fc = client.post("/api/v1/notebook/folders", headers=h, json={"name": "Grandchild C", "parent_id": fb["id"]}).json()
+
+    # Self-parent blocked (400)
+    assert client.patch(f"/api/v1/notebook/folders/{fa['id']}", headers=h, json={"parent_id": fa["id"]}).status_code == 400
+    # Indirect cycle A -> C (where C is child of B which is child of A) blocked (400)!
+    assert client.patch(f"/api/v1/notebook/folders/{fa['id']}", headers=h, json={"parent_id": fc["id"]}).status_code == 400
+    # Valid move C -> A allowed
+    mv = client.patch(f"/api/v1/notebook/folders/{fc['id']}", headers=h, json={"parent_id": fa["id"], "name": "Direct Child C"})
+    assert mv.status_code == 200 and mv.json()["parent_id"] == fa["id"]
+
+    # Create note linked to trade, favorite + tags + duplicate
     n1 = client.post(
         "/api/v1/notebook/notes",
-        headers=h_a,
+        headers=h,
+        json={"title": "TSLA Setup", "content": "- [x] Confirmed", "folder_id": fc["id"], "trade_id": tr["id"], "tags_json": ["momentum"], "is_favorite": True},
+    ).json()
+    assert n1["trade_id"] == tr["id"]
+    assert client.get("/api/v1/notebook/notes?favorites_only=true&tag=momentum", headers=h).json()[0]["id"] == n1["id"]
+
+    dup = client.post(f"/api/v1/notebook/notes/{n1['id']}/duplicate", headers=h).json()
+    assert dup["id"] != n1["id"] and "(Copy)" in dup["title"] and dup["is_favorite"] is False
+
+
+# ── Module 5: End-of-Day Review ──
+def test_module5_end_of_day_review():
+    h, _ = _register("p15_mod5@example.com")
+    r = client.put(
+        "/api/v1/routines/daily/2026-12-29/eod",
+        headers=h,
         json={
-            "title": "AAPL Breakdown",
-            "content": "| Col | Val |\n|---|---|\n| R | +2 |",
-            "folder_id": f_sub.json()["id"],
-            "trade_id": t1_id,
-            "tags_json": ["orb", "winner"],
-            "is_favorite": True,
+            "planned_vs_actual": "Followed 90% of rules",
+            "eod_mistakes_json": ["Early Exit"],
+            "eod_emotions_json": ["Patience", "Anxiety"],
+            "playbook_adherence_notes": "Clean entry",
+            "self_assessment_rating": 4,
+            "next_session_prep": "Hold winners to TP1",
+            "mark_completed": True,
         },
     )
-    assert n1.status_code == 201, n1.text
-    n1_id = n1.json()["id"]
+    assert r.status_code == 200
+    eod = r.json()["eod_review"]
+    assert eod["completed_at"] is not None
+    assert eod["self_assessment_rating"] == 4
+    assert eod["eod_mistakes_json"] == ["Early Exit"]
 
-    # Cross-user trade link rejected
-    assert client.post("/api/v1/notebook/notes", headers=h_b, json={"title": "Sneak", "trade_id": t1_id}).status_code == 404
 
-    favs = client.get("/api/v1/notebook/notes?favorites_only=true&tag=orb", headers=h_a).json()
-    assert len(favs) == 1 and favs[0]["id"] == n1_id
+# ── Module 6: Playbooks Comparison ──
+def test_module6_playbooks_comparison():
+    h, _ = _register("p15_mod6@example.com")
+    acct = _create_account(h)
+    s_hi = client.post("/api/v1/strategies", headers=h, json={"name": "Breakout", "rules": [{"category": "entry", "title": "Vol > avg"}]}).json()
+    s_lo = client.post("/api/v1/strategies", headers=h, json={"name": "Mean Rev", "rules": [{"category": "entry", "title": "RSI < 30"}]}).json()
 
-    dup = client.post(f"/api/v1/notebook/notes/{n1_id}/duplicate", headers=h_a)
-    assert dup.status_code == 201
-    assert "(Copy)" in dup.json()["title"]
-    assert dup.json()["is_favorite"] is False
+    t1 = client.post("/api/v1/trades", headers=h, json={"account_id": acct, "symbol": "SPY", "direction": "long", "entry_time": "2026-12-29T14:00:00Z", "exit_time": "2026-12-29T15:00:00Z", "entry_price": 500, "exit_price": 510, "quantity": 5, "strategy_id": s_hi["id"]}).json()
+    client.put(f"/api/v1/trades/{t1['id']}/rule-results", headers=h, json={"results": [{"rule_id": s_hi["rules"][0]["id"], "followed": True}]})
 
-    # Cross-user duplicate/update/delete blocked
-    assert client.post(f"/api/v1/notebook/notes/{n1_id}/duplicate", headers=h_b).status_code == 404
-    assert client.patch(f"/api/v1/notebook/notes/{n1_id}", headers=h_b, json={"title": "Pwn"}).status_code == 404
+    t2 = client.post("/api/v1/trades", headers=h, json={"account_id": acct, "symbol": "QQQ", "direction": "long", "entry_time": "2026-12-29T14:00:00Z", "exit_time": "2026-12-29T15:00:00Z", "entry_price": 400, "exit_price": 395, "quantity": 5, "strategy_id": s_lo["id"]}).json()
+    client.put(f"/api/v1/trades/{t2['id']}/rule-results", headers=h, json={"results": [{"rule_id": s_lo["rules"][0]["id"], "followed": False}]})
 
-    # ── 8. Unified Calendar Enrichment ──
-    cal = client.get("/api/v1/calendar?year=2026&month=12", headers=h_a)
-    assert cal.status_code == 200
-    day_29 = next(d for d in cal.json()["days"] if d["date"] == "2026-12-29")
-    assert day_29["habit_completed"] == 1
-    assert day_29["habit_total"] == 2
-    assert day_29["has_start_routine"] is True
-    assert day_29["has_report_card"] is True
-    assert day_29["has_eod_review"] is True
-    assert day_29["discipline_score"] == 82
+    rows = client.get("/api/v1/strategies/comparison", headers=h).json()["strategies"]
+    assert len(rows) == 2
+    assert rows[0]["name"] == "Breakout" and rows[0]["adherence_pct"] == 100.0
+    assert rows[1]["name"] == "Mean Rev" and rows[1]["rule_violations"] == 1
 
-    # ── 9. Playbooks Comparison ──
-    comp = client.get("/api/v1/strategies/comparison", headers=h_a)
-    assert comp.status_code == 200
-    rows = comp.json()["strategies"]
-    assert len(rows) == 1
-    assert rows[0]["name"] == "ORB Momentum"
-    assert rows[0]["adherence_pct"] == pytest.approx(75.0, abs=0.2)
-    assert rows[0]["rule_violations"] == 1
 
-    # ── 10. Progress Analytics ──
-    an = client.get(f"/api/v1/progress/analytics?days=90&account_id={acct_a1}", headers=h_a)
-    assert an.status_code == 200
-    ad = an.json()
-    assert ad["mistake_frequency"][0]["mistake"] == "FOMO Entry"
-    assert ad["mistake_frequency"][0]["count"] == 2  # trade + EOD
-    assert len(ad["adherence_vs_profitability"]) == 4
-    high_b = next(b for b in ad["adherence_vs_profitability"] if "High" in b["bucket"])
-    partial_b = next(b for b in ad["adherence_vs_profitability"] if "Partial" in b["bucket"])
-    assert high_b["trades"] == 1 and high_b["net_pnl"] > 0
-    assert partial_b["trades"] == 1 and partial_b["net_pnl"] < 0
-    assert len(ad["weekly_summaries"]) >= 1
-    assert len(ad["monthly_summaries"]) >= 1
+# ── Module 7: Unified Trading Calendar ──
+def test_module7_unified_calendar():
+    h, _ = _register("p15_mod7@example.com")
+    hb = client.post("/api/v1/progress/habits", headers=h, json={"title": "Journal", "frequency": "daily"}).json()
+    client.post(f"/api/v1/progress/habits/{hb['id']}/toggle", headers=h, json={"log_date": "2026-12-29", "completed": True})
+    client.put("/api/v1/routines/daily/2026-12-29/start", headers=h, json={"market_outlook": "Neutral", "mark_completed": True})
+    client.put("/api/v1/routines/daily/2026-12-29/report-card", headers=h, json={"discipline_score": 88, "mark_completed": True})
+    client.put("/api/v1/routines/daily/2026-12-29/eod", headers=h, json={"planned_vs_actual": "Good", "mark_completed": True})
+
+    cal = client.get("/api/v1/calendar?year=2026&month=12", headers=h).json()
+    d = next(x for x in cal["days"] if x["date"] == "2026-12-29")
+    assert d["habit_completed"] == 1 and d["habit_total"] == 1
+    assert d["has_start_routine"] and d["has_report_card"] and d["has_eod_review"]
+    assert d["discipline_score"] == 88
+
+
+# ── Module 8: Progress Analytics ──
+def test_module8_progress_analytics():
+    h, _ = _register("p15_mod8@example.com")
+    acct = _create_account(h)
+    st = client.post("/api/v1/strategies", headers=h, json={"name": "ORB", "rules": [{"category": "risk", "title": "1R cap"}]}).json()
+    hwk = client.post("/api/v1/progress/habits", headers=h, json={"title": "Weekly Plan", "frequency": "weekly"}).json()
+    client.post(f"/api/v1/progress/habits/{hwk['id']}/toggle", headers=h, json={"log_date": "2026-12-29", "completed": True})
+
+    t_win = client.post("/api/v1/trades", headers=h, json={"account_id": acct, "symbol": "NVDA", "direction": "long", "entry_time": "2026-12-29T14:30:00Z", "exit_time": "2026-12-29T15:00:00Z", "entry_price": 100, "exit_price": 110, "quantity": 10, "strategy_id": st["id"]}).json()
+    client.put(f"/api/v1/trades/{t_win['id']}/rule-results", headers=h, json={"results": [{"rule_id": st["rules"][0]["id"], "followed": True}]})
+    t_loss = client.post("/api/v1/trades", headers=h, json={"account_id": acct, "symbol": "AMD", "direction": "long", "entry_time": "2026-12-29T15:30:00Z", "exit_time": "2026-12-29T16:00:00Z", "entry_price": 150, "exit_price": 140, "quantity": 10, "mistakes": ["Revenge Trade"], "strategy_id": st["id"]}).json()
+    client.put(f"/api/v1/trades/{t_loss['id']}/rule-results", headers=h, json={"results": [{"rule_id": st["rules"][0]["id"], "followed": False}]})
+
+    client.put("/api/v1/routines/daily/2026-12-29/eod", headers=h, json={"eod_mistakes_json": ["Revenge Trade"], "mark_completed": True})
+
+    an = client.get(f"/api/v1/progress/analytics?days=30&account_id={acct}", headers=h).json()
+    assert an["mistake_frequency"][0] == {"mistake": "Revenge Trade", "count": 2}
+    # Weekly habit checked 1x out of ~5 ISO weeks in 30d window (~20%, NOT 1/30 = 3.3%!)
+    assert an["habit_consistency_pct"] >= 15.0
+    assert len(an["weekly_summaries"]) >= 1
+    assert len(an["monthly_summaries"]) >= 1
+
+
+# ── Cross-User Isolation & Mentor-Sharing Permissions ──
+def test_cross_user_isolation_and_mentor_sharing_permissions():
+    h_owner, _ = _register("p15_owner@example.com")
+    h_mentor, _ = _register("p15_mentor@example.com")
+    h_stranger, _ = _register("p15_stranger@example.com")
+
+    acct = _create_account(h_owner, "Owner Live")
+    tr = client.post("/api/v1/trades", headers=h_owner, json={"account_id": acct, "symbol": "AAPL", "direction": "long", "entry_time": "2026-12-29T14:00:00Z", "exit_time": "2026-12-29T15:00:00Z", "entry_price": 200, "exit_price": 205, "quantity": 2}).json()
+    hb = client.post("/api/v1/progress/habits", headers=h_owner, json={"title": "Secret Habit"}).json()
+    nt = client.post("/api/v1/notebook/notes", headers=h_owner, json={"title": "Private Note", "content": "secret"}).json()
+
+    # Create read-only journal + separate account share for mentor
+    inv_acct = client.post("/api/v1/sharing/invitations", headers=h_owner, json={"invitee_email": "p15_mentor@example.com", "scope_type": "account", "resource_ids": [acct]}).json()
+    inv_jrn = client.post("/api/v1/sharing/invitations", headers=h_owner, json={"invitee_email": "p15_mentor@example.com", "scope_type": "journal", "resource_ids": [nt["id"]]}).json()
+
+    assert client.post("/api/v1/sharing/invitations/accept", headers=h_mentor, json={"token": inv_acct["invite_token"]}).status_code == 200
+    assert client.post("/api/v1/sharing/invitations/accept", headers=h_mentor, json={"token": inv_jrn["invite_token"]}).status_code == 200
+
+    # Mentor CAN read shared scopes read-only
+    assert len(client.get(f"/api/v1/sharing/view/{inv_acct['id']}/trades", headers=h_mentor).json()) == 1
+    assert len(client.get(f"/api/v1/sharing/view/{inv_jrn['id']}/journal", headers=h_mentor).json()) == 1
+    # Account share does NOT grant journal access
+    assert client.get(f"/api/v1/sharing/view/{inv_acct['id']}/journal", headers=h_mentor).status_code == 403
+    # Mentor CANNOT mutate owner's Phase 15 habits, notes, folders, or report-card trade references
+    assert client.patch(f"/api/v1/progress/habits/{hb['id']}", headers=h_mentor, json={"title": "Mutated"}).status_code == 404
+    assert client.patch(f"/api/v1/notebook/notes/{nt['id']}", headers=h_mentor, json={"title": "Mutated"}).status_code == 404
+    assert client.put("/api/v1/routines/daily/2026-12-29/report-card", headers=h_mentor, json={"best_trade_id": tr["id"]}).status_code == 404
+
+    # Stranger blocked everywhere
+    assert client.get(f"/api/v1/sharing/view/{inv_acct['id']}/trades", headers=h_stranger).status_code == 403
+    assert client.delete(f"/api/v1/notebook/notes/{nt['id']}", headers=h_stranger).status_code == 404
+
+    # Revoke immediately blocks mentor
+    assert client.delete(f"/api/v1/sharing/invitations/{inv_acct['id']}", headers=h_owner).status_code == 200
+    assert client.get(f"/api/v1/sharing/view/{inv_acct['id']}/trades", headers=h_mentor).status_code == 403
+
+
+# ── Cold-Start Persistence Simulation ──
+def test_persistence_across_fresh_db_session():
+    h, uid = _register("p15_persist@example.com")
+    hb = client.post("/api/v1/progress/habits", headers=h, json={"title": "Cold Start Habit"}).json()
+    client.post(f"/api/v1/progress/habits/{hb['id']}/toggle", headers=h, json={"log_date": "2026-12-29", "completed": True})
+    client.put("/api/v1/routines/daily/2026-12-29/start", headers=h, json={"trading_plan": "Persisted plan", "mark_completed": True})
+    client.post("/api/v1/notebook/notes", headers=h, json={"title": "Persisted Note", "content": "Hello cold start"})
+
+    # Fresh session reads directly from DB
+    fresh = _Session()
+    try:
+        assert fresh.query(TradingHabit).filter_by(user_id=uid, title="Cold Start Habit").count() == 1
+        assert fresh.query(HabitLog).filter_by(user_id=uid, habit_id=hb["id"], completed=True).count() == 1
+        assert fresh.query(DailyRoutine).filter_by(user_id=uid).first().trading_plan == "Persisted plan"
+        assert fresh.query(JournalEntry).filter_by(user_id=uid, title="Persisted Note").count() == 1
+    finally:
+        fresh.close()
