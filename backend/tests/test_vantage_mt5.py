@@ -291,6 +291,8 @@ def test_generated_mt5_agent_is_strictly_readonly_and_vantage_ready():
     assert "order_send" not in code
     assert "order_check" not in code
     assert "TRADE_ACTION_DEAL" not in code
-    assert "mt5-deal-" in code
+    assert "broker_deal_id" in code
+    assert "sync_cursor_at" in code
+    assert "BATCH_SIZE" in code
     # Ensure valid Python syntax
     compile(code, "edgeledger_mt5_agent.py", "exec")

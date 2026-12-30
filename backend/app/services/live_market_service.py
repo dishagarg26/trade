@@ -24,6 +24,23 @@ BINANCE_WS_BASE = "wss://stream.binance.com:9443"
 
 VALID_INTERVALS = {"1m", "3m", "5m", "15m", "30m", "1h", "4h", "1d"}
 
+# Explicit reference FX rates (USD value of 1 unit); never disguised as a live FX feed
+REFERENCE_FX_RATES_TO_USD: dict[str, Any] = {
+    "USD": "1",
+    "USDT": "1",
+    "EUR": "1.08",
+    "GBP": "1.27",
+    "INR": "0.0119",
+    "JPY": "0.0066",
+    "CAD": "0.72",
+    "AUD": "0.65",
+    "CHF": "1.13",
+    "NZD": "0.59",
+    "SGD": "0.75",
+    "AED": "0.2723",
+    "HKD": "0.128",
+}
+
 LIVE_CRYPTO_SYMBOLS: list[dict[str, str]] = [
     {"symbol": "BTCUSDT", "base": "BTC", "quote": "USDT", "name": "Bitcoin"},
     {"symbol": "ETHUSDT", "base": "ETH", "quote": "USDT", "name": "Ethereum"},

@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session, joinedload
 
 from app.api.v1.helpers import (
     build_filtered_trades_query,
+    get_account_currency_summary,
     get_initial_balance_and_flows,
     serialize_trade,
     trades_to_records,
@@ -92,11 +93,16 @@ def dashboard_summary(
         include_demo=include_demo,
     )
     trades = q.options(joinedload(Trade.tag_links).joinedload(TradeTag.tag)).order_by(Trade.entry_time.desc()).all()
-    init_bal, flows = get_initial_balance_and_flows(db, user.id, account_id)
+    base_ccy = (user.preferences.base_currency if user.preferences else "USD").upper()
+    ccy_info = get_account_currency_summary(db, user.id, base_ccy, account_id=account_id)
+    reporting_ccy = ccy_info["reporting_currency"]
+    acct_ccy_map = ccy_info["account_currency_map"]
+
+    init_bal, flows = get_initial_balance_and_flows(db, user.id, account_id, base_currency=reporting_ccy)
     be_thresh = to_decimal(user.preferences.breakeven_threshold if user.preferences else Decimal("0.01"))
     display_tz = user.preferences.timezone if user.preferences else "UTC"
     metrics = compute_portfolio_metrics(
-        trades_to_records(trades),
+        trades_to_records(trades, account_currencies=acct_ccy_map, base_currency=reporting_ccy),
         init_bal,
         flows,
         breakeven_threshold=be_thresh,
@@ -170,6 +176,12 @@ def dashboard_summary(
 
     result = {
         "metrics": metrics,
+        "currency_summary": {
+            "reporting_currency": reporting_ccy,
+            "account_currencies": ccy_info["account_currencies"],
+            "mixed_currencies": ccy_info["mixed_currencies"],
+            "fx_rates_source": ccy_info["fx_rates_source"],
+        },
         "radar": compute_radar_scores(metrics, adherence_pct),
         "adherence_pct": adherence_pct,
         "win_loss_distribution": win_loss_distribution,

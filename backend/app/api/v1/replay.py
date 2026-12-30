@@ -557,14 +557,25 @@ def get_trade_replay(
         .order_by(MarketCandle.timestamp.asc())
         .all()
     )
-    if real_candles:
+    # Require real candles to actually overlap trade window; never masquerade unrelated bars as trade coverage
+    et_utc = trade.entry_time if trade.entry_time.tzinfo else trade.entry_time.replace(tzinfo=timezone.utc)
+    xt_utc = (trade.exit_time if trade.exit_time.tzinfo else trade.exit_time.replace(tzinfo=timezone.utc)) if trade.exit_time else et_utc
+    overlapping_real = [
+        c for c in real_candles
+        if (c.timestamp if c.timestamp.tzinfo else c.timestamp.replace(tzinfo=timezone.utc)) >= (et_utc - timedelta(days=2))
+        and (c.timestamp if c.timestamp.tzinfo else c.timestamp.replace(tzinfo=timezone.utc)) <= (xt_utc + timedelta(days=2))
+    ]
+    if overlapping_real:
+        data_source = "csv_upload" if overlapping_real[0].data_source.startswith("csv_upload") else overlapping_real[0].data_source
+        candles = overlapping_real
+    elif real_candles:
+        # Keep real candles for honest "no_coverage" status rather than fabricating synthetic OHLCV over real data
         data_source = "csv_upload" if real_candles[0].data_source.startswith("csv_upload") else real_candles[0].data_source
         candles = real_candles
     else:
         data_source = "synthetic_demo"
         tf_min = {"1m": 1, "5m": 5, "15m": 15, "1h": 60, "4h": 240, "1d": 1440}.get(timeframe, 15)
-        et = trade.entry_time if trade.entry_time.tzinfo else trade.entry_time.replace(tzinfo=timezone.utc)
-        start_dt = et - timedelta(minutes=tf_min * 40)
+        start_dt = et_utc - timedelta(minutes=tf_min * 40)
         candles = ensure_candles(
             db,
             symbol=f"REPLAY_{trade.symbol}_{trade.id[:6].upper()}",
@@ -593,7 +604,7 @@ def get_trade_replay(
                     "text": f"{'IN' if is_entry else 'OUT'} {ex.side.upper()} {float(ex.quantity):g} @ {float(ex.price):.2f}",
                 })
         else:
-            entry_ts = int((trade.entry_time.replace(tzinfo=timezone.utc) if trade.entry_time.tzinfo is None else trade.entry_time).timestamp())
+            entry_ts = int(et_utc.timestamp())
             entry_bar = min(chart, key=lambda c: abs(c["time"] - entry_ts))
             markers.append({
                 "time": entry_bar["time"],
@@ -603,7 +614,7 @@ def get_trade_replay(
                 "text": f"ENTRY {trade.direction.upper()} @ {float(trade.entry_price):.2f}",
             })
             if trade.exit_time and trade.exit_price is not None:
-                exit_ts = int((trade.exit_time.replace(tzinfo=timezone.utc) if trade.exit_time.tzinfo is None else trade.exit_time).timestamp())
+                exit_ts = int(xt_utc.timestamp())
                 exit_bar = min(chart, key=lambda c: abs(c["time"] - exit_ts))
                 markers.append({
                     "time": exit_bar["time"],
@@ -613,7 +624,7 @@ def get_trade_replay(
                     "text": f"EXIT @ {float(trade.exit_price):.2f}",
                 })
 
-    # Compute exact MFE & MAE from candle series
+    # Compute exact MFE & MAE from candle series with strict coverage validation
     excursion = compute_mfe_mae(
         direction=trade.direction,
         entry_price=to_decimal(trade.entry_price),
@@ -623,23 +634,46 @@ def get_trade_replay(
         quantity=to_decimal(trade.quantity),
         contract_multiplier=to_decimal(trade.contract_multiplier, Decimal("1")),
         fx_rate=to_decimal(trade.fx_rate_to_account, Decimal("1")),
+        allow_closest_fallback=False,
     )
+    cov_status = str(excursion.get("coverage_status") or "no_coverage")
+    is_synth = data_source == "synthetic_demo"
+    if is_synth:
+        mfe_label = "synthetic_estimate"
+    elif cov_status == "full":
+        mfe_label = "verified_ohlcv"
+    elif cov_status == "partial":
+        mfe_label = "partial_bar_estimate"
+    else:
+        mfe_label = "insufficient_coverage"
 
     return {
         "trade": serialize_trade(trade, include_details=True),
         "timeframe": timeframe,
         "data_source": data_source,
-        "is_synthetic": data_source == "synthetic_demo",
+        "is_synthetic": is_synth,
+        "candle_coverage": {
+            "status": cov_status,
+            "covered": cov_status in ("full", "partial"),
+            "overlap_bars": int(excursion.get("overlap_bars") or 0),
+        },
         "mfe_mae": {
-            "mfe": safe_float(excursion["mfe"], 2),
-            "mae": safe_float(excursion["mae"], 2),
-            "mfe_price": safe_float(excursion["mfe_price"], 4),
-            "mae_price": safe_float(excursion["mae_price"], 4),
+            "mfe": safe_float(excursion["mfe"], 2) if excursion["mfe"] is not None else None,  # type: ignore[arg-type]
+            "mae": safe_float(excursion["mae"], 2) if excursion["mae"] is not None else None,  # type: ignore[arg-type]
+            "mfe_price": safe_float(excursion["mfe_price"], 4) if excursion["mfe_price"] is not None else None,  # type: ignore[arg-type]
+            "mae_price": safe_float(excursion["mae_price"], 4) if excursion["mae_price"] is not None else None,  # type: ignore[arg-type]
+            "status": mfe_label,
+            "is_estimated": bool(is_synth or excursion.get("is_estimated")),
+            "is_synthetic": is_synth,
         },
         "notice": (
             "Displaying clearly labeled synthetic price context anchored to your trade's entry timestamp/price. Upload real CSV OHLCV data or fetch from Binance Public for exact historical tape."
-            if data_source == "synthetic_demo"
-            else f"Loaded verified candles from {data_source}."
+            if is_synth
+            else (
+                f"Loaded verified candles from {data_source}."
+                if cov_status == "full"
+                else f"Candles from {data_source} do not fully cover this trade window ({cov_status}). MFE/MAE labeled honestly."
+            )
         ),
         "tick_replay_note": "Tick-level, time-and-sales, and order-book replay require a licensed L1/L2 market data feed.",
         "candles": chart,

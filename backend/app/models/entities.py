@@ -136,9 +136,16 @@ class AccountTransaction(Base):
     currency: Mapped[str] = mapped_column(String(10), default="USD", nullable=False)
     occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
     description: Mapped[str] = mapped_column(String(255), default="", nullable=False)
+    external_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    dedup_hash: Mapped[Optional[str]] = mapped_column(String(64), index=True, nullable=True)
+    source: Mapped[str] = mapped_column(String(40), default="manual", server_default="manual", nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
 
     account: Mapped["TradingAccount"] = relationship(back_populates="transactions")
+
+    __table_args__ = (
+        UniqueConstraint("account_id", "dedup_hash", name="uq_account_tx_account_dedup"),
+    )
 
 
 class Instrument(Base):
@@ -293,6 +300,7 @@ class Trade(Base):
     __table_args__ = (
         CheckConstraint("direction IN ('long', 'short')", name="ck_trades_direction"),
         CheckConstraint("status IN ('open', 'closed', 'partial')", name="ck_trades_status"),
+        UniqueConstraint("account_id", "dedup_hash", name="uq_trades_account_dedup"),
         Index("ix_trades_user_entry", "user_id", "entry_time"),
         Index("ix_trades_user_account_status", "user_id", "account_id", "status"),
     )
@@ -317,6 +325,49 @@ class TradeExecution(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
 
     trade: Mapped["Trade"] = relationship(back_populates="executions")
+
+    __table_args__ = (
+        UniqueConstraint("user_id", "external_exec_id", name="uq_trade_exec_user_ext"),
+    )
+
+
+class BrokerDeal(Base):
+    """Canonical immutable broker deal / ledger record (MT5, MT4, and future brokers).
+
+    Stores every raw broker deal including BUY/SELL executions AND cash-flow events
+    (balance, deposit, withdrawal, credit, charge, correction, commission adjustments)
+    with strict DB-level deduplication per (account_id, broker_code, broker_deal_id).
+    """
+    __tablename__ = "broker_deals"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False)
+    account_id: Mapped[str] = mapped_column(String(36), ForeignKey("trading_accounts.id", ondelete="CASCADE"), index=True, nullable=False)
+    connection_id: Mapped[Optional[str]] = mapped_column(String(36), ForeignKey("broker_connections.id", ondelete="SET NULL"), index=True, nullable=True)
+    broker_code: Mapped[str] = mapped_column(String(32), default="mt5", nullable=False)
+    broker_deal_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    position_id: Mapped[Optional[str]] = mapped_column(String(128), index=True, nullable=True)
+    order_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    symbol: Mapped[str] = mapped_column(String(40), default="", index=True, nullable=False)
+    deal_type: Mapped[str] = mapped_column(String(24), nullable=False)  # buy | sell | balance | credit | charge | correction | bonus | commission | other
+    entry_type: Mapped[str] = mapped_column(String(16), default="", nullable=False)  # in | out | inout | out_by | ""
+    executed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True, nullable=False)
+    price: Mapped[Decimal] = mapped_column(Numeric(20, 8), default=Decimal("0"), nullable=False)
+    volume: Mapped[Decimal] = mapped_column(Numeric(20, 8), default=Decimal("0"), nullable=False)
+    commission: Mapped[Decimal] = mapped_column(Numeric(20, 4), default=Decimal("0"), nullable=False)
+    fee: Mapped[Decimal] = mapped_column(Numeric(20, 4), default=Decimal("0"), nullable=False)
+    swap: Mapped[Decimal] = mapped_column(Numeric(20, 4), default=Decimal("0"), nullable=False)
+    profit: Mapped[Decimal] = mapped_column(Numeric(20, 4), default=Decimal("0"), nullable=False)
+    contract_multiplier: Mapped[Decimal] = mapped_column(Numeric(20, 6), default=Decimal("1"), nullable=False)
+    comment: Mapped[str] = mapped_column(String(255), default="", nullable=False)
+    is_cash_flow: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    raw_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("account_id", "broker_code", "broker_deal_id", name="uq_broker_deal_identity"),
+        Index("ix_broker_deals_acct_pos", "account_id", "position_id"),
+    )
 
 
 class TradeAttachment(Base):
@@ -533,7 +584,9 @@ class SimulatedOrder(Base):
     stop_price: Mapped[Optional[Decimal]] = mapped_column(Numeric(20, 8), nullable=True)
     stop_loss: Mapped[Optional[Decimal]] = mapped_column(Numeric(20, 8), nullable=True)
     take_profit: Mapped[Optional[Decimal]] = mapped_column(Numeric(20, 8), nullable=True)
-    status: Mapped[str] = mapped_column(String(16), default="pending", nullable=False)  # pending | filled | cancelled
+    leverage: Mapped[Decimal] = mapped_column(Numeric(10, 2), default=Decimal("10"), server_default="10", nullable=False)
+    reserved_margin: Mapped[Decimal] = mapped_column(Numeric(20, 4), default=Decimal("0"), server_default="0", nullable=False)
+    status: Mapped[str] = mapped_column(String(16), default="pending", nullable=False)  # pending | filled | cancelled | rejected_margin
     created_bar_index: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     filled_bar_index: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     filled_price: Mapped[Optional[Decimal]] = mapped_column(Numeric(20, 8), nullable=True)
@@ -560,6 +613,8 @@ class SimulatedTrade(Base):
     exit_bar_index: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     commission: Mapped[Decimal] = mapped_column(Numeric(20, 4), default=Decimal("0"), nullable=False)
     slippage_cost: Mapped[Decimal] = mapped_column(Numeric(20, 4), default=Decimal("0"), nullable=False)
+    leverage: Mapped[Decimal] = mapped_column(Numeric(10, 2), default=Decimal("10"), server_default="10", nullable=False)
+    reserved_margin: Mapped[Decimal] = mapped_column(Numeric(20, 4), default=Decimal("0"), server_default="0", nullable=False)
     gross_pnl: Mapped[Decimal] = mapped_column(Numeric(20, 4), default=Decimal("0"), nullable=False)
     net_pnl: Mapped[Decimal] = mapped_column(Numeric(20, 4), default=Decimal("0"), nullable=False)
     r_multiple: Mapped[Optional[Decimal]] = mapped_column(Numeric(14, 4), nullable=True)

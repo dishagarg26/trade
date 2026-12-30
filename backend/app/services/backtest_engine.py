@@ -101,12 +101,46 @@ def check_margin_available(
     quantity: Decimal,
     multiplier: Decimal = Decimal("1"),
     leverage: Decimal = Decimal("10"),
+    already_reserved_margin: Decimal = ZERO,
 ) -> tuple[bool, Decimal]:
-    """Check whether required margin <= available_balance."""
+    """Check whether required margin <= free buying power (available_balance - already_reserved_margin)."""
     lev = max(Decimal("1"), to_decimal(leverage, Decimal("10")))
     notional = to_decimal(price) * to_decimal(quantity) * to_decimal(multiplier, Decimal("1"))
     required_margin = q4(notional / lev)
-    return required_margin <= to_decimal(available_balance), required_margin
+    free_margin = max(ZERO, to_decimal(available_balance) - max(ZERO, to_decimal(already_reserved_margin)))
+    return required_margin <= free_margin, required_margin
+
+
+def compute_aggregate_reserved_margin(
+    open_trades: list,
+    pending_orders: list,
+    multiplier: Decimal = Decimal("1"),
+    exclude_order_id: Optional[str] = None,
+) -> tuple[Decimal, Decimal, Decimal]:
+    """Compute (open_position_margin, pending_order_margin, total_reserved_margin)."""
+    open_margin = ZERO
+    for t in open_trades:
+        stored = to_decimal(getattr(t, "reserved_margin", ZERO))
+        if stored > ZERO:
+            open_margin += stored
+        else:
+            lev = max(Decimal("1"), to_decimal(getattr(t, "leverage", Decimal("10")), Decimal("10")))
+            open_margin += q4(to_decimal(t.entry_price) * to_decimal(t.quantity) * multiplier / lev)
+
+    pending_margin = ZERO
+    for o in pending_orders:
+        if exclude_order_id and getattr(o, "id", None) == exclude_order_id:
+            continue
+        stored = to_decimal(getattr(o, "reserved_margin", ZERO))
+        if stored > ZERO:
+            pending_margin += stored
+        else:
+            ref_px = to_decimal(getattr(o, "limit_price", None) or getattr(o, "stop_price", None) or ZERO)
+            lev = max(Decimal("1"), to_decimal(getattr(o, "leverage", Decimal("10")), Decimal("10")))
+            if ref_px > ZERO:
+                pending_margin += q4(ref_px * to_decimal(o.quantity) * multiplier / lev)
+
+    return q4(open_margin), q4(pending_margin), q4(open_margin + pending_margin)
 
 
 def evaluate_sl_tp_on_bar(

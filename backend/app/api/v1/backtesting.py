@@ -27,6 +27,7 @@ from app.services.backtest_engine import (
     DEFAULT_MULTIPLIERS,
     apply_fill_friction,
     check_margin_available,
+    compute_aggregate_reserved_margin,
     compute_simulated_pnl,
     evaluate_pending_order_on_bar,
     evaluate_sl_tp_on_bar,
@@ -200,6 +201,19 @@ def _session_state(db: Session, s: BacktestingSession, user_id: str) -> dict:
             "notes": t.notes,
         })
 
+    open_trades_only = [t for t in sim_trades if t.status == "open"]
+    pending_orders_only = [o for o in orders if o.status == "pending"]
+    used_margin, pending_margin, total_reserved = compute_aggregate_reserved_margin(
+        open_trades_only, pending_orders_only, mult
+    )
+    equity_with_upnl = to_decimal(s.current_balance) + unrealized
+    free_margin = max(Decimal("0"), to_decimal(s.current_balance) - total_reserved)
+    margin_level_pct = (
+        round(float(equity_with_upnl / used_margin * Decimal("100")), 1)
+        if used_margin > Decimal("0")
+        else None
+    )
+
     return {
         "session": {
             "id": s.id,
@@ -213,8 +227,12 @@ def _session_state(db: Session, s: BacktestingSession, user_id: str) -> dict:
             "dataset_immutable": True,
             "initial_balance": safe_float(s.initial_balance, 2),
             "current_balance": safe_float(s.current_balance, 2),
-            "equity_with_unrealized": safe_float(to_decimal(s.current_balance) + unrealized, 2),
+            "equity_with_unrealized": safe_float(equity_with_upnl, 2),
             "unrealized_pnl": safe_float(unrealized, 2),
+            "used_margin": safe_float(used_margin, 2),
+            "pending_order_margin": safe_float(pending_margin, 2),
+            "free_margin": safe_float(free_margin, 2),
+            "margin_level_pct": margin_level_pct,
             "current_bar_index": visible_idx,
             "total_bars": len(candles),
             "commission_per_unit": safe_float(s.commission_per_unit, 4),
@@ -354,6 +372,17 @@ def place_order(
     bar = candles[min(s.current_bar_index - 1, len(candles) - 1)]
 
     mult = _multiplier_for(s)
+    open_trades = (
+        db.query(SimulatedTrade)
+        .filter(SimulatedTrade.session_id == s.id, SimulatedTrade.user_id == user.id, SimulatedTrade.status == "open")
+        .all()
+    )
+    pending_orders = (
+        db.query(SimulatedOrder)
+        .filter(SimulatedOrder.session_id == s.id, SimulatedOrder.user_id == user.id, SimulatedOrder.status == "pending")
+        .all()
+    )
+    _, _, already_reserved = compute_aggregate_reserved_margin(open_trades, pending_orders, mult)
     ref_px = to_decimal(payload.limit_price or payload.stop_price or bar.close)
     ok_margin, req_margin = check_margin_available(
         available_balance=to_decimal(s.current_balance),
@@ -361,11 +390,16 @@ def place_order(
         quantity=to_decimal(payload.quantity),
         multiplier=mult,
         leverage=to_decimal(payload.leverage),
+        already_reserved_margin=already_reserved,
     )
     if not ok_margin:
+        free_now = max(Decimal("0"), to_decimal(s.current_balance) - already_reserved)
         raise HTTPException(
             status_code=400,
-            detail=f"Insufficient margin: required ${float(req_margin):,.2f}, available ${float(s.current_balance):,.2f} (leverage {payload.leverage}x).",
+            detail=(
+                f"Insufficient aggregate buying power: required ${float(req_margin):,.2f}, "
+                f"free margin ${float(free_now):,.2f} (reserved ${float(already_reserved):,.2f}, leverage {payload.leverage}x)."
+            ),
         )
 
     order = SimulatedOrder(
@@ -379,6 +413,8 @@ def place_order(
         stop_price=to_decimal(payload.stop_price) if payload.stop_price else None,
         stop_loss=to_decimal(payload.stop_loss) if payload.stop_loss else None,
         take_profit=to_decimal(payload.take_profit) if payload.take_profit else None,
+        leverage=to_decimal(payload.leverage),
+        reserved_margin=req_margin,
         created_bar_index=s.current_bar_index - 1,
         status="pending",
     )
@@ -403,6 +439,8 @@ def place_order(
             entry_time=bar.timestamp,
             entry_bar_index=s.current_bar_index - 1,
             slippage_cost=slip_unit * to_decimal(payload.quantity) * mult,
+            leverage=to_decimal(payload.leverage),
+            reserved_margin=req_margin,
             status="open",
         )
         db.add(sim_t)
@@ -464,11 +502,36 @@ def step_session(
                 to_decimal(bar.high), to_decimal(bar.low), to_decimal(bar.open),
             )
             if trigger is not None:
+                cur_open = (
+                    db.query(SimulatedTrade)
+                    .filter(SimulatedTrade.session_id == s.id, SimulatedTrade.user_id == user.id, SimulatedTrade.status == "open")
+                    .all()
+                )
+                cur_pend = (
+                    db.query(SimulatedOrder)
+                    .filter(SimulatedOrder.session_id == s.id, SimulatedOrder.user_id == user.id, SimulatedOrder.status == "pending")
+                    .all()
+                )
+                _, _, other_reserved = compute_aggregate_reserved_margin(cur_open, cur_pend, mult, exclude_order_id=o.id)
                 fill_p, slip_unit = apply_fill_friction(trigger, o.side, s.spread_bps, s.slippage_bps)
+                ok_fill_margin, fill_req_margin = check_margin_available(
+                    available_balance=to_decimal(s.current_balance),
+                    price=fill_p,
+                    quantity=to_decimal(o.quantity),
+                    multiplier=mult,
+                    leverage=to_decimal(getattr(o, "leverage", Decimal("10")), Decimal("10")),
+                    already_reserved_margin=other_reserved,
+                )
+                if not ok_fill_margin:
+                    o.status = "rejected_margin"
+                    o.reserved_margin = Decimal("0")
+                    db.flush()
+                    continue
                 o.status = "filled"
                 o.filled_price = fill_p
                 o.filled_bar_index = s.current_bar_index - 1
                 o.filled_at = bar.timestamp
+                o.reserved_margin = fill_req_margin
                 db.add(SimulatedTrade(
                     user_id=user.id,
                     session_id=s.id,
@@ -481,6 +544,8 @@ def step_session(
                     entry_time=bar.timestamp,
                     entry_bar_index=s.current_bar_index - 1,
                     slippage_cost=slip_unit * to_decimal(o.quantity) * mult,
+                    leverage=to_decimal(getattr(o, "leverage", Decimal("10")), Decimal("10")),
+                    reserved_margin=fill_req_margin,
                     status="open",
                 ))
         db.flush()
@@ -581,6 +646,7 @@ def close_simulated_trade(
         )
         t.quantity = orig_qty - close_qty
         t.slippage_cost = to_decimal(t.slippage_cost) * (Decimal("1") - ratio)
+        t.reserved_margin = to_decimal(t.reserved_margin) * (Decimal("1") - ratio)
         db.add(closed_slice)
         s.current_balance = to_decimal(s.current_balance) + to_decimal(pnl["net_pnl"])
     else:

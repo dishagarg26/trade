@@ -188,8 +188,15 @@ export default function BrokersPage() {
 
   const downloadAgent = async (connId: string) => {
     const token = typeof window !== "undefined" ? localStorage.getItem("edgeledger_token") : "";
-    const url = `${API_BASE}/api/v1/brokers/connections/${connId}/mt5-agent.py?bridge_key=${encodeURIComponent(generatedKey || "PASTE_YOUR_BRIDGE_KEY_HERE")}`;
-    const res = await fetch(url, { headers: token ? { Authorization: `Bearer ${token}` } : {} });
+    const url = `${API_BASE}/api/v1/brokers/connections/${connId}/mt5-agent`;
+    const res = await fetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify({ bridge_key: generatedKey || "PASTE_YOUR_BRIDGE_KEY_HERE" }),
+    });
     const text = await res.text();
     const blob = new Blob([text], { type: "text/x-python" });
     const a = document.createElement("a");
@@ -201,8 +208,15 @@ export default function BrokersPage() {
 
   const loadEaCode = async (connId: string) => {
     const token = typeof window !== "undefined" ? localStorage.getItem("edgeledger_token") : "";
-    const url = `${API_BASE}/api/v1/brokers/connections/${connId}/mt-ea?bridge_key=${encodeURIComponent(generatedKey || "PASTE_YOUR_BRIDGE_KEY_HERE")}`;
-    const res = await fetch(url, { headers: token ? { Authorization: `Bearer ${token}` } : {} });
+    const url = `${API_BASE}/api/v1/brokers/connections/${connId}/mt-ea`;
+    const res = await fetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify({ bridge_key: generatedKey || "PASTE_YOUR_BRIDGE_KEY_HERE" }),
+    });
     setEaCode(await res.text());
   };
 

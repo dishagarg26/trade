@@ -22,24 +22,14 @@ def generate_mt5_python_agent(
     login_hint: str = "",
 ) -> str:
     heartbeat_url = ingest_url.replace("/ingest", "/heartbeat")
-    return f'''r"""EdgeLedger Real-Time MetaTrader 5 Bridge Agent v2.0 (Windows / VPS — Strictly Read-Only).
+    return f'''r"""EdgeLedger Real-Time MetaTrader 5 Bridge Agent v3.0 (Windows / VPS — Strictly Read-Only).
 
-Supports Vantage Markets and all MT5 terminals. Never places, modifies, or closes orders.
-
-Setup:
-  1. Open Vantage International MT5 (or MetaTrader 5) on Windows / Windows VPS and log in
-     with your Investor (Read-Only) password.
-  2. Install dependencies once:
-       pip install MetaTrader5 httpx
-  3. Run this script:
-       python edgeledger_mt5_agent.py
-     (Add --once for a single diagnostic check and sync.)
-
-Optional environment variables (for headless VPS / custom Vantage install paths):
-  MT5_TERMINAL_PATH  e.g. C:\\Program Files\\Vantage International MT5\\terminal64.exe
-  MT5_LOGIN          e.g. 12345678
-  MT5_PASSWORD       your Investor (Read-Only) password
-  MT5_SERVER         e.g. VantageInternational-Demo
+Phase 12 Financial Integrity Edition:
+- Sends ALL canonical MT5 raw deals (trading executions + balance/deposit/withdrawal/credit/charge/commission)
+  in safe batches of 100 so 1,000+ trade accounts sync cleanly without timeouts.
+- Uses durable server-returned `sync_cursor_at` & `oldest_open_position_at` so long-held positions
+  are never dropped during incremental sync.
+- Strictly read-only: never places, modifies, or closes orders.
 """
 import argparse
 import os
@@ -51,12 +41,13 @@ from pathlib import Path
 import httpx
 import MetaTrader5 as mt5
 
-AGENT_VERSION = "2.0.0"
+AGENT_VERSION = "3.0.0"
 INGEST_URL = os.getenv("EDGELEDGER_INGEST_URL", "{ingest_url}")
 HEARTBEAT_URL = os.getenv("EDGELEDGER_HEARTBEAT_URL", "{heartbeat_url}")
 BRIDGE_KEY = os.getenv("EDGELEDGER_BRIDGE_KEY", "{bridge_key}")
 POLL_SECONDS = int(os.getenv("EDGELEDGER_POLL_SECONDS", "{poll_seconds}"))
-LOOKBACK_DAYS = int(os.getenv("EDGELEDGER_LOOKBACK_DAYS", "90"))
+LOOKBACK_DAYS = int(os.getenv("EDGELEDGER_LOOKBACK_DAYS", "365"))
+BATCH_SIZE = int(os.getenv("EDGELEDGER_BATCH_SIZE", "100"))
 
 DEFAULT_SERVER_HINT = "{server_hint}"
 DEFAULT_LOGIN_HINT = "{login_hint}"
@@ -114,10 +105,7 @@ def _init_mt5() -> bool:
     if err_code == -6:
         print("  -> Authorization failed (-6). Check MT5_SERVER, MT5_LOGIN, and Investor Password.")
     elif err_code in (-10003, -10004, -10005):
-        print("  -> Terminal IPC failed. Open Vantage MT5 Desktop, log in, and keep it running.")
-        print("  -> Or set MT5_TERMINAL_PATH to your exact terminal64.exe path.")
-    elif term_path == "":
-        print("  -> Vantage MT5 path not auto-detected. Set MT5_TERMINAL_PATH if installed elsewhere.")
+        print("  -> Terminal IPC failed. Open MT5 Desktop, log in, and keep it running.")
     return False
 
 
@@ -156,98 +144,44 @@ def fetch_account_snapshot() -> tuple[dict, list]:
     return metrics, positions
 
 
-def fetch_deals(since_dt: datetime) -> list:
+def fetch_canonical_deals(since_dt: datetime) -> list:
     now = datetime.now(timezone.utc) + timedelta(minutes=5)
-    deals = mt5.history_deals_get(since_dt, now) or []
-    by_pos = {{}}
-    for d in deals:
-        if getattr(d, "type", None) not in (0, 1):  # DEAL_TYPE_BUY=0, DEAL_TYPE_SELL=1 only
-            continue
-        by_pos.setdefault(d.position_id or d.ticket, []).append(d)
-
-    payload = []
-    for pos_id, legs in by_pos.items():
-        if not pos_id:
-            continue
-        legs.sort(key=lambda x: x.time_msc)
-        ins = [l for l in legs if l.entry == 0]
-        outs = [l for l in legs if l.entry in (1, 2)]
-        if not ins:
-            continue
-        entry = ins[0]
-        direction = "long" if entry.type == 0 else "short"
-        entry_dt = datetime.fromtimestamp(entry.time, tz=timezone.utc).isoformat()
-        comm = sum(abs(float(l.commission)) for l in legs)
-        swap = sum(float(l.swap) for l in legs)
-        fee = sum(abs(float(l.fee)) for l in legs if hasattr(l, "fee"))
-        deal_ids = ",".join(str(l.ticket) for l in legs if getattr(l, "ticket", None))
-        if outs:
-            exit_leg = outs[-1]
-            exit_dt = datetime.fromtimestamp(exit_leg.time, tz=timezone.utc).isoformat()
-            qty = sum(float(l.volume) for l in outs) or float(entry.volume)
-            gross_pnl = sum(float(l.profit) for l in outs)
-            net_pnl = gross_pnl - comm - fee + swap
-            payload.append({{
-                "external_id": f"mt5-deal-{{exit_leg.ticket}}",
-                "symbol": entry.symbol,
-                "asset_class": "forex",
-                "direction": direction,
-                "status": "closed",
-                "entry_time": entry_dt,
-                "exit_time": exit_dt,
-                "entry_price": str(entry.price),
-                "exit_price": str(exit_leg.price),
-                "quantity": str(qty),
-                "commissions": str(round(comm, 4)),
-                "fees": str(round(fee, 4)),
-                "swap_charges": str(round(swap, 4)),
-                "gross_pnl": str(round(gross_pnl, 4)),
-                "net_pnl": str(round(net_pnl, 4)),
-                "exchange": "MT5",
-                "notes": f"MT5 position #{{pos_id}} (deals: {{deal_ids}})",
-            }})
-        else:
-            payload.append({{
-                "external_id": f"mt5-open-{{pos_id}}",
-                "symbol": entry.symbol,
-                "asset_class": "forex",
-                "direction": direction,
-                "status": "open",
-                "entry_time": entry_dt,
-                "entry_price": str(entry.price),
-                "quantity": str(float(entry.volume)),
-                "commissions": str(round(comm, 4)),
-                "swap_charges": str(round(swap, 4)),
-                "exchange": "MT5",
-                "notes": f"MT5 open position #{{pos_id}} (deals: {{deal_ids}})",
-            }})
-    return payload
+    raw = mt5.history_deals_get(since_dt, now) or []
+    out = []
+    for d in raw:
+        ts_sec = (float(d.time_msc) / 1000.0) if getattr(d, "time_msc", 0) else float(d.time)
+        out.append({{
+            "broker_deal_id": str(d.ticket),
+            "position_id": str(getattr(d, "position_id", "") or ""),
+            "order_id": str(getattr(d, "order", "") or ""),
+            "symbol": str(getattr(d, "symbol", "") or ""),
+            "deal_type": int(d.type),
+            "entry_type": int(getattr(d, "entry", 0)),
+            "executed_at": datetime.fromtimestamp(ts_sec, tz=timezone.utc).isoformat(),
+            "price": str(getattr(d, "price", 0)),
+            "volume": str(getattr(d, "volume", 0)),
+            "commission": str(getattr(d, "commission", 0)),
+            "fee": str(getattr(d, "fee", 0)),
+            "swap": str(getattr(d, "swap", 0)),
+            "profit": str(getattr(d, "profit", 0)),
+            "comment": str(getattr(d, "comment", "") or ""),
+        }})
+    return out
 
 
-def send_heartbeat(client: httpx.Client, metrics: dict, positions: list) -> bool:
-    r = client.post(
-        HEARTBEAT_URL,
-        headers=_headers(),
-        json={{
-            "source": "mt5_python_agent",
-            "agent_version": AGENT_VERSION,
-            "account_metrics": metrics,
-            "open_positions": positions,
-        }},
-    )
-    if r.status_code == 200:
-        print(f"[{{_ts()}}] Heartbeat OK | balance={{metrics.get('balance')}} {{metrics.get('currency')}} equity={{metrics.get('equity')}} open={{len(positions)}}")
-        return True
-    if r.status_code == 401:
-        print("[ERROR] HTTP 401 Unauthorized — Bridge Key mismatch or rotated. Download a fresh agent from EdgeLedger.")
-    else:
-        print(f"[ERROR] Heartbeat HTTP {{r.status_code}}: {{r.text[:220]}}")
-    return False
+def _parse_iso(val):
+    if not val:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(val).replace("Z", "+00:00"))
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
 
 
 def main():
-    parser = argparse.ArgumentParser(description="EdgeLedger Read-Only MT5 Bridge Agent")
-    parser.add_argument("--once", action="store_true", help="Run a single heartbeat + sync cycle and exit")
+    parser = argparse.ArgumentParser(description="EdgeLedger Read-Only MT5 Bridge Agent v3")
+    parser.add_argument("--once", action="store_true", help="Run a single heartbeat + canonical sync cycle and exit")
     args = parser.parse_args()
 
     if not BRIDGE_KEY or BRIDGE_KEY == "PASTE_YOUR_BRIDGE_KEY_HERE":
@@ -259,25 +193,65 @@ def main():
 
     info = mt5.account_info()
     if info is None:
-        print(f"[ERROR] MT5 connected but account_info() returned None: {{mt5.last_error()}}")
+        print(f"[ERROR] account_info() returned None: {{mt5.last_error()}}")
         mt5.shutdown()
         sys.exit(1)
 
     print(f"[{{_ts()}}] Read-Only MT5 Bridge v{{AGENT_VERSION}} connected to #{{info.login}} ({{info.server}})")
     if DEFAULT_SERVER_HINT and info.server.lower() != DEFAULT_SERVER_HINT.lower():
-        print(f"[WARN] Terminal server '{{info.server}}' differs from EdgeLedger hint '{{DEFAULT_SERVER_HINT}}'.")
+        print(f"[WARN] Terminal server '{{info.server}}' differs from EdgeLedger hint '{{DEFAULT_SERVER_HINT}}' (server enforces strict validation).")
     if DEFAULT_LOGIN_HINT and str(info.login) != DEFAULT_LOGIN_HINT:
-        print(f"[WARN] Terminal login '#{{info.login}}' differs from EdgeLedger hint '#{{DEFAULT_LOGIN_HINT}}'.")
-    print(f"[{{_ts()}}] Sync interval: {{POLL_SECONDS}}s | Ingest: {{INGEST_URL}}")
+        print(f"[WARN] Terminal login '#{{info.login}}' differs from EdgeLedger hint '#{{DEFAULT_LOGIN_HINT}}' (server enforces strict validation).")
 
     last_since = datetime.now(timezone.utc) - timedelta(days=LOOKBACK_DAYS)
+    first_cycle = True
     try:
         while True:
             try:
                 metrics, positions = fetch_account_snapshot()
-                trades = fetch_deals(last_since)
-                with httpx.Client(timeout=20.0) as client:
-                    if trades:
+                with httpx.Client(timeout=45.0) as client:
+                    # 1. Send heartbeat first so UI updates immediately & returns durable cursor
+                    hb = client.post(
+                        HEARTBEAT_URL,
+                        headers=_headers(),
+                        json={{
+                            "source": "mt5_python_agent",
+                            "agent_version": AGENT_VERSION,
+                            "account_metrics": metrics,
+                            "open_positions": positions,
+                        }},
+                    )
+                    if hb.status_code == 409:
+                        print(f"[ERROR] Identity mismatch (HTTP 409): {{hb.text[:240]}}")
+                        if args.once:
+                            sys.exit(1)
+                        time.sleep(POLL_SECONDS)
+                        continue
+                    if hb.status_code == 401:
+                        print("[ERROR] HTTP 401 Unauthorized — Bridge Key mismatch or rotated.")
+                        if args.once:
+                            sys.exit(1)
+                        time.sleep(POLL_SECONDS)
+                        continue
+                    if hb.status_code == 200:
+                        hb_data = hb.json()
+                        print(f"[{{_ts()}}] Heartbeat OK | balance={{metrics.get('balance')}} {{metrics.get('currency')}} equity={{metrics.get('equity')}} open={{len(positions)}}")
+                        if not first_cycle:
+                            cursor_dt = _parse_iso(hb_data.get("sync_cursor_at"))
+                            oldest_open_dt = _parse_iso(hb_data.get("oldest_open_position_at"))
+                            if cursor_dt:
+                                cand = cursor_dt - timedelta(days=2)
+                                if oldest_open_dt and oldest_open_dt - timedelta(days=1) < cand:
+                                    cand = oldest_open_dt - timedelta(days=1)
+                                last_since = cand
+
+                    # 2. Push canonical raw deals in safe batches of BATCH_SIZE
+                    deals = fetch_canonical_deals(last_since)
+                    total_inserted = 0
+                    total_skipped = 0
+                    total_cf = 0
+                    for i in range(0, len(deals), BATCH_SIZE):
+                        batch = deals[i : i + BATCH_SIZE]
                         r = client.post(
                             INGEST_URL,
                             headers=_headers(),
@@ -286,34 +260,26 @@ def main():
                                 "agent_version": AGENT_VERSION,
                                 "account_metrics": metrics,
                                 "open_positions": positions,
-                                "trades": trades,
+                                "deals": batch,
                             }},
                         )
                         if r.status_code == 200:
-                            data = r.json()
-                            print(
-                                f"[{{_ts()}}] Sync OK | fetched={{data.get('fetched_count')}} "
-                                f"imported={{data.get('imported_count')}} dupes={{data.get('skipped_duplicates')}} "
-                                f"balance={{metrics.get('balance')}} {{metrics.get('currency')}}"
-                            )
-                            last_since = datetime.now(timezone.utc) - timedelta(days=2)
-                        elif r.status_code == 401:
-                            print("[ERROR] HTTP 401 Unauthorized — Bridge Key mismatch or rotated.")
-                            if args.once:
-                                sys.exit(1)
+                            d = r.json()
+                            total_inserted += int(d.get("deals_inserted") or 0)
+                            total_skipped += int(d.get("deals_skipped") or 0)
+                            total_cf += int(d.get("cash_flows_imported") or 0)
                         else:
-                            print(f"[ERROR] Sync HTTP {{r.status_code}}: {{r.text[:220]}}")
+                            print(f"[ERROR] Batch ingest HTTP {{r.status_code}}: {{r.text[:220]}}")
                             if args.once:
                                 sys.exit(1)
-                    else:
-                        ok = send_heartbeat(client, metrics, positions)
-                        if not ok and args.once:
-                            sys.exit(1)
+                            break
+                    if deals:
+                        print(f"[{{_ts()}}] Canonical Sync OK | deals={{len(deals)}} new={{total_inserted}} dupes={{total_skipped}} cash_flows={{total_cf}}")
+                    first_cycle = False
             except Exception as exc:
                 print(f"[ERROR] Cycle failed: {{exc}}")
                 if args.once:
                     sys.exit(1)
-
             if args.once:
                 break
             time.sleep(POLL_SECONDS)

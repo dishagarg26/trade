@@ -119,20 +119,42 @@ def compute_mfe_mae(
     quantity: Decimal = ONE,
     contract_multiplier: Decimal = ONE,
     fx_rate: Decimal = ONE,
-) -> dict[str, Optional[Decimal]]:
+    allow_closest_fallback: bool = False,
+) -> dict[str, Optional[Decimal | str | int | bool]]:
     """Calculate Maximum Favorable Excursion (MFE) and Maximum Adverse Excursion (MAE)
-    in account currency from OHLCV candles overlapping [entry_time, exit_time]."""
+    in account currency from OHLCV candles strictly overlapping [entry_time, exit_time].
+
+    Never fabricates MFE/MAE from unrelated bars outside the trade window when
+    `allow_closest_fallback=False` (default).
+    """
     if not candles:
-        return {"mfe": None, "mae": None, "mfe_price": None, "mae_price": None}
+        return {
+            "mfe": None, "mae": None, "mfe_price": None, "mae_price": None,
+            "coverage_status": "no_candles", "overlap_bars": 0, "is_estimated": True,
+        }
 
     et = int((entry_time if entry_time.tzinfo else entry_time.replace(tzinfo=timezone.utc)).timestamp())
     xt = int((exit_time if exit_time.tzinfo else exit_time.replace(tzinfo=timezone.utc)).timestamp()) if exit_time else None
 
     window = [c for c in candles if c["time"] >= et and (xt is None or c["time"] <= xt)]
+    is_estimated = False
+    coverage_status = "full"
     if not window:
-        # Fall back to closest bar around entry
+        if not allow_closest_fallback:
+            return {
+                "mfe": None, "mae": None, "mfe_price": None, "mae_price": None,
+                "coverage_status": "no_coverage", "overlap_bars": 0, "is_estimated": True,
+            }
         closest = min(candles, key=lambda c: abs(c["time"] - et))
         window = [closest]
+        is_estimated = True
+        coverage_status = "fallback_closest_bar"
+    elif xt is not None:
+        first_bar = min(c["time"] for c in window)
+        last_bar = max(c["time"] for c in window)
+        if first_bar > et + 3600 or last_bar < xt - 3600:
+            coverage_status = "partial"
+            is_estimated = True
 
     ep = to_decimal(entry_price)
     qty = to_decimal(quantity, ONE)
@@ -158,6 +180,9 @@ def compute_mfe_mae(
         "mae": q4(-(mae_per_unit * qty * mult * fx)),
         "mfe_price": q4(mfe_price),
         "mae_price": q4(mae_price),
+        "coverage_status": coverage_status,
+        "overlap_bars": len(window),
+        "is_estimated": is_estimated,
     }
 
 
