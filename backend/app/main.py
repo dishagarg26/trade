@@ -122,5 +122,6 @@ def health():
         "service": settings.APP_NAME,
         "database": "sqlite" if settings.is_sqlite else "postgresql",
         "cache": cache.mode,
+        "cache_prefix": cache.key_prefix,
         "llm_configured": settings.LLM_PROVIDER.lower() not in ("none", "", "disabled") and bool(settings.LLM_API_KEY),
     }

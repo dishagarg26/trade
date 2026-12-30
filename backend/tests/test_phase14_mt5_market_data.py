@@ -350,3 +350,19 @@ def test_audit_connection_scoping_db_throttle_stale_recovery_and_sync_isolation(
     }).status_code == 409
     after_bal = next(a for a in client.get("/api/v1/accounts", headers=h).json() if a["id"] == aid1)["current_balance"]
     assert before_bal == after_bal
+
+
+def test_redis_key_prefix_isolation_prod_vs_preview(monkeypatch):
+    """Verify production and preview Redis keys are strictly namespaced."""
+    from app.core.cache import _resolve_key_prefix
+
+    monkeypatch.delenv("REDIS_KEY_PREFIX", raising=False)
+    monkeypatch.setenv("VERCEL_ENV", "production")
+    assert _resolve_key_prefix() == "el:production:"
+
+    monkeypatch.setenv("VERCEL_ENV", "preview")
+    monkeypatch.setenv("VERCEL_GIT_COMMIT_REF", "feat/mt5-market-data")
+    assert _resolve_key_prefix() == "el:preview:feat-mt5-market-data:"
+
+    monkeypatch.setenv("REDIS_KEY_PREFIX", "custom_env")
+    assert _resolve_key_prefix() == "custom_env:"
