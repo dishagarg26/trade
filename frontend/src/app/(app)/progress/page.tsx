@@ -44,6 +44,7 @@ import {
   Textarea,
 } from "@/components/ui/primitives";
 import { cn, formatCurrency, pnlClass } from "@/lib/utils";
+import { TradeTargetWidget } from "@/components/targets/TradeTargetWidget";
 
 const CATEGORIES = [
   { value: "pre_market", label: "Pre-Market" },
@@ -264,6 +265,9 @@ export default function ProgressPage() {
               <Link href={`/routines?date=${anchorDate}`}>
                 <Button variant="secondary" size="sm">Open Daily Rituals</Button>
               </Link>
+              <Link href="/goals#targets">
+                <Button variant="outline" size="sm">Trade Targets</Button>
+              </Link>
             </div>
           </div>
 
@@ -318,6 +322,8 @@ export default function ProgressPage() {
               <div className="text-[10px] text-muted mt-0.5">Rolling 90-day record</div>
             </Card>
           </div>
+
+          <TradeTargetWidget accountId={accountId} />
 
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
             {/* Habit Checklist */}

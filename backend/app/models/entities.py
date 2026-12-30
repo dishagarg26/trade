@@ -1000,3 +1000,39 @@ class DailyRoutine(Base):
     __table_args__ = (
         UniqueConstraint("user_id", "routine_date", name="uq_daily_routine_date"),
     )
+
+
+# ---------------------------------------------------------------------------
+# 13. Trade Target & Progress Planner (Tracking Goals Only)
+# ---------------------------------------------------------------------------
+class TradeTarget(Base):
+    """Customizable trade-count tracking targets separated by live / demo / backtest scope.
+
+    Never deletes historical trades on reset/archive/delete. Counts canonical distinct
+    trades (not individual execution fills, scale-ins, or partial close legs).
+    """
+    __tablename__ = "trade_targets"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False)
+    account_id: Mapped[Optional[str]] = mapped_column(String(36), ForeignKey("trading_accounts.id", ondelete="SET NULL"), index=True, nullable=True)
+    strategy_id: Mapped[Optional[str]] = mapped_column(String(36), ForeignKey("strategies.id", ondelete="SET NULL"), index=True, nullable=True)
+    symbol: Mapped[str] = mapped_column(String(40), default="", nullable=False)
+
+    title: Mapped[str] = mapped_column(String(160), nullable=False)
+    target_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    period_type: Mapped[str] = mapped_column(String(24), default="monthly", nullable=False)  # monthly | quarterly | yearly | custom
+    start_date: Mapped[datetime] = mapped_column(Date, nullable=False)
+    end_date: Mapped[datetime] = mapped_column(Date, nullable=False)
+    data_scope: Mapped[str] = mapped_column(String(24), default="live", nullable=False)  # live | demo | backtest
+    status: Mapped[str] = mapped_column(String(24), default="active", index=True, nullable=False)  # active | paused | archived | completed
+
+    trading_days_json: Mapped[list] = mapped_column(JSON, default=lambda: [0, 1, 2, 3, 4], nullable=False)  # 0=Mon..6=Sun
+    holidays_json: Mapped[list] = mapped_column(JSON, default=list, nullable=False)  # ["YYYY-MM-DD", ...]
+    daily_plan_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)  # {"YYYY-MM-DD": int}
+    milestones_json: Mapped[list] = mapped_column(JSON, default=lambda: [25, 50, 75, 100], nullable=False)
+
+    reset_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    notes: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False)

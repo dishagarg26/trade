@@ -31,6 +31,7 @@ from app.api.v1 import (
     strategies,
     subscriptions,
     tags,
+    trade_targets,
     trades,
     users,
     ws,
@@ -115,6 +116,7 @@ app.include_router(live_market.router, prefix=API_PREFIX)
 app.include_router(mt5_market.router, prefix=API_PREFIX)
 app.include_router(progress.router, prefix=API_PREFIX)
 app.include_router(routines.router, prefix=API_PREFIX)
+app.include_router(trade_targets.router, prefix=API_PREFIX)
 app.include_router(live_market.ws_router)
 app.include_router(ws.router)
 

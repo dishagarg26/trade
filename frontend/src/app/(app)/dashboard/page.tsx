@@ -63,6 +63,7 @@ import {
   pnlClass,
   sessionLabel,
 } from "@/lib/utils";
+import { TradeTargetWidget } from "@/components/targets/TradeTargetWidget";
 
 interface WidgetCfg {
   id: string;
@@ -626,6 +627,9 @@ export default function DashboardPage() {
             </CardContent>
           </Card>
         );
+
+      case "trade_targets":
+        return <TradeTargetWidget key={w.id} accountId={filters.account_id} />;
 
       default:
         return null;

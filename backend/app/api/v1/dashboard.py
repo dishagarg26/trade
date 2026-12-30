@@ -49,6 +49,7 @@ DEFAULT_WIDGETS = [
     {"id": "session_perf", "title": "Session Performance", "visible": True, "order": 10, "size": "md"},
     {"id": "recent_trades", "title": "Recent Trades", "visible": True, "order": 11, "size": "lg"},
     {"id": "open_positions", "title": "Open Positions", "visible": True, "order": 12, "size": "md"},
+    {"id": "trade_targets", "title": "Trade Target & Progress", "visible": True, "order": 13, "size": "lg"},
 ]
 
 
@@ -204,7 +205,13 @@ def get_layout(user: User = Depends(get_current_user), db: Session = Depends(get
     )
     if not layout:
         return {"id": None, "name": "Default Layout", "widgets": DEFAULT_WIDGETS}
-    return {"id": layout.id, "name": layout.name, "widgets": layout.widgets_json}
+    # Merge any newly introduced default widgets so existing users can toggle/reorder them
+    saved = list(layout.widgets_json or [])
+    known = {w.get("id") for w in saved}
+    for dw in DEFAULT_WIDGETS:
+        if dw["id"] not in known:
+            saved.append(dw)
+    return {"id": layout.id, "name": layout.name, "widgets": saved}
 
 
 @router.put("/layout")
