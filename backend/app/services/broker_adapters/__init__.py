@@ -930,7 +930,9 @@ class MetaTraderAdapter(GenericKeyAdapter):
         token: str,
         login: str,
         server: str,
+        tenant_tag: str = "",
     ) -> Optional[dict[str, Any]]:
+        """Tenant-isolated MetaApi lookup: NEVER reuse another tenant's account under a shared token."""
         try:
             r = client.get(
                 f"{prov_base}/users/current/accounts",
@@ -942,12 +944,20 @@ class MetaTraderAdapter(GenericKeyAdapter):
             if not isinstance(items, list):
                 return None
             for acc in items:
-                if (
+                matches_identity = (
                     str(acc.get("login") or "").strip() == login
                     and str(acc.get("server") or "").strip().lower() == server.lower()
                     and str(acc.get("platform") or "").strip().lower() == self.spec.code
-                ):
-                    return acc
+                )
+                if not matches_identity:
+                    continue
+                if tenant_tag:
+                    # Strictly require tenant ownership prefix when shared METAAPI_TOKEN is used
+                    acc_name = str(acc.get("name") or "")
+                    if acc_name.startswith(f"EL:{tenant_tag}:"):
+                        return acc
+                    continue
+                return acc
         except Exception:
             return None
         return None
@@ -955,7 +965,7 @@ class MetaTraderAdapter(GenericKeyAdapter):
     def provision_cloud_account(
         self, credentials: dict[str, Any]
     ) -> tuple[Optional[str], str, str, str]:
-        """Find or auto-provision a MetaApi Cloud MT4/MT5 account (returns id, region, err, status)."""
+        """Find or auto-provision a tenant-isolated MetaApi Cloud MT4/MT5 account."""
         token = self._effective_metaapi_token(credentials)
         existing_id = str(credentials.get("metaapi_account_id") or "").strip()
         if existing_id:
@@ -965,6 +975,7 @@ class MetaTraderAdapter(GenericKeyAdapter):
         login = str(credentials.get("login") or "").strip()
         password = str(credentials.get("investor_password") or "").strip()
         server = str(credentials.get("server") or "").strip()
+        tenant_tag = str(credentials.get("_tenant_id") or "").strip()[:12]
         if not (login and password and server):
             return (
                 None,
@@ -975,7 +986,9 @@ class MetaTraderAdapter(GenericKeyAdapter):
         try:
             prov_base = self._provision_url()
             with httpx.Client(timeout=25.0) as client:
-                found = self._find_existing_metaapi_account(client, prov_base, token, login, server)
+                found = self._find_existing_metaapi_account(
+                    client, prov_base, token, login, server, tenant_tag=tenant_tag
+                )
                 if found and found.get("_id"):
                     return (
                         str(found["_id"]),
@@ -990,8 +1003,13 @@ class MetaTraderAdapter(GenericKeyAdapter):
                         "",
                         "connecting",
                     )
+                acc_label = (
+                    f"EL:{tenant_tag}:{self.spec.code.upper()}:{login}"
+                    if tenant_tag
+                    else f"EdgeLedger {self.spec.code.upper()} {login} ({server})"
+                )
                 body = {
-                    "name": f"EdgeLedger {self.spec.code.upper()} {login} ({server})",
+                    "name": acc_label,
                     "type": "cloud-g2",
                     "login": login,
                     "password": password,

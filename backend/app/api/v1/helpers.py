@@ -1,9 +1,10 @@
 """Shared API v1 helpers: strict user-scoped queries, serializers, balance recalculation."""
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import date, datetime, time as dt_time, timezone
 from decimal import Decimal
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
@@ -23,10 +24,41 @@ from app.services.math_engine import (
     CashFlowRecord,
     ExecutionInput,
     TradeRecord,
+    convert_currency,
     reconstruct_trade_from_executions,
     safe_float,
     to_decimal,
 )
+from app.services.live_market_service import REFERENCE_FX_RATES_TO_USD
+
+
+def safe_zoneinfo(tz_name: Optional[str]) -> ZoneInfo:
+    try:
+        return ZoneInfo(tz_name or "UTC")
+    except Exception:
+        return ZoneInfo("UTC")
+
+
+def to_local_dt(dt: datetime, tz_name: Optional[str] = "UTC") -> datetime:
+    utc_dt = dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    return utc_dt.astimezone(safe_zoneinfo(tz_name))
+
+
+def local_day_bounds_utc(target: date, tz_name: Optional[str] = "UTC") -> tuple[datetime, datetime]:
+    tz = safe_zoneinfo(tz_name)
+    start_local = datetime.combine(target, dt_time(0, 0, 0), tzinfo=tz)
+    end_local = datetime.combine(target, dt_time(23, 59, 59, 999999), tzinfo=tz)
+    return start_local.astimezone(timezone.utc), end_local.astimezone(timezone.utc)
+
+
+def convert_to_base_currency(amount: Decimal, from_currency: str, base_currency: str) -> Decimal:
+    src = (from_currency or "USD").upper().strip()
+    dst = (base_currency or "USD").upper().strip()
+    if src == dst:
+        return to_decimal(amount)
+    if src in REFERENCE_FX_RATES_TO_USD and dst in REFERENCE_FX_RATES_TO_USD:
+        return convert_currency(amount, src, dst, REFERENCE_FX_RATES_TO_USD)
+    return to_decimal(amount)
 
 
 def invalidate_user_cache(user_id: str) -> None:
@@ -214,30 +246,39 @@ def build_filtered_trades_query(
     return q
 
 
-def trades_to_records(trades: list[Trade]) -> list[TradeRecord]:
-    return [
-        TradeRecord(
+def trades_to_records(
+    trades: list[Trade],
+    account_currencies: Optional[dict[str, str]] = None,
+    base_currency: Optional[str] = None,
+) -> list[TradeRecord]:
+    out: list[TradeRecord] = []
+    for t in trades:
+        src_ccy = (account_currencies or {}).get(t.account_id, base_currency or "USD")
+        dst_ccy = base_currency or src_ccy
+        def _cv(v: object) -> Decimal:
+            d = to_decimal(v)
+            return convert_to_base_currency(d, src_ccy, dst_ccy) if base_currency else d
+        out.append(TradeRecord(
             id=t.id,
             symbol=t.symbol,
             direction=t.direction,
             status=t.status,
             entry_time=t.entry_time,
             exit_time=t.exit_time,
-            gross_pnl=to_decimal(t.gross_pnl),
-            net_pnl=to_decimal(t.net_pnl),
-            commissions=to_decimal(t.commissions),
-            fees=to_decimal(t.fees),
-            swap_charges=to_decimal(t.swap_charges),
+            gross_pnl=_cv(t.gross_pnl),
+            net_pnl=_cv(t.net_pnl),
+            commissions=_cv(abs(to_decimal(t.commissions))),
+            fees=_cv(abs(to_decimal(t.fees))),
+            swap_charges=_cv(t.swap_charges),
             r_multiple=t.r_multiple,
             planned_rr=t.planned_rr,
             holding_duration_seconds=t.holding_duration_seconds,
             strategy_id=t.strategy_id,
             trading_session=t.trading_session,
             asset_class=t.asset_class,
-            unrealized_pnl=to_decimal(t.unrealized_pnl),
-        )
-        for t in trades
-    ]
+            unrealized_pnl=_cv(t.unrealized_pnl),
+        ))
+    return out
 
 
 def recompute_trade_from_db_executions(db: Session, trade: Trade) -> None:
@@ -292,7 +333,10 @@ def recompute_trade_from_db_executions(db: Session, trade: Trade) -> None:
 
 
 def get_initial_balance_and_flows(
-    db: Session, user_id: str, account_id: Optional[str] = None
+    db: Session,
+    user_id: str,
+    account_id: Optional[str] = None,
+    base_currency: Optional[str] = None,
 ) -> tuple[Decimal, list[CashFlowRecord]]:
     aq = db.query(TradingAccount).filter(TradingAccount.user_id == user_id)
     tq = db.query(AccountTransaction).filter(AccountTransaction.user_id == user_id)
@@ -301,9 +345,46 @@ def get_initial_balance_and_flows(
         tq = tq.filter(AccountTransaction.account_id == account_id)
     accounts = aq.all()
     txs = tq.all()
-    init_bal = sum((to_decimal(a.initial_balance) for a in accounts), Decimal("0"))
+    acct_ccy = {a.id: (a.currency or "USD").upper() for a in accounts}
+    init_bal = sum(
+        (
+            convert_to_base_currency(to_decimal(a.initial_balance), acct_ccy[a.id], base_currency)
+            if base_currency else to_decimal(a.initial_balance)
+            for a in accounts
+        ),
+        Decimal("0"),
+    )
     flows = [
-        CashFlowRecord(occurred_at=tx.occurred_at, tx_type=tx.tx_type, amount=to_decimal(tx.amount))
+        CashFlowRecord(
+            occurred_at=tx.occurred_at,
+            tx_type=tx.tx_type,
+            amount=(
+                convert_to_base_currency(to_decimal(tx.amount), tx.currency or acct_ccy.get(tx.account_id, "USD"), base_currency)
+                if base_currency else to_decimal(tx.amount)
+            ),
+        )
         for tx in txs
     ]
     return init_bal, flows
+
+
+def get_account_currency_summary(
+    db: Session, user_id: str, base_currency: str, account_id: Optional[str] = None
+) -> dict:
+    aq = db.query(TradingAccount).filter(TradingAccount.user_id == user_id)
+    if account_id:
+        aq = aq.filter(TradingAccount.id == account_id)
+    accounts = aq.all()
+    ccys = sorted({(a.currency or "USD").upper() for a in accounts})
+    acct_map = {a.id: (a.currency or "USD").upper() for a in accounts}
+    reporting = (base_currency or "USD").upper()
+    if account_id and account_id in acct_map:
+        reporting = acct_map[account_id]
+    mixed = len(ccys) > 1 or (bool(ccys) and ccys != [reporting])
+    return {
+        "reporting_currency": reporting,
+        "account_currencies": ccys,
+        "account_currency_map": acct_map,
+        "mixed_currencies": mixed,
+        "fx_rates_source": "reference_rates_usd" if mixed else "native",
+    }

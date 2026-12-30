@@ -10,7 +10,14 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from app.api.v1.helpers import serialize_trade
+from app.api.v1.helpers import (
+    convert_to_base_currency,
+    get_account_currency_summary,
+    local_day_bounds_utc,
+    serialize_trade,
+    to_local_dt,
+)
+from app.services.math_engine import to_decimal
 from app.core.database import get_db
 from app.core.deps import get_current_user
 from app.models.entities import JournalEntry, JournalTemplate, Trade, User
@@ -52,13 +59,27 @@ def get_calendar_month(
 ):
     first_day = date(year, month, 1)
     last_dom = py_cal.monthrange(year, month)[1]
-    start_dt = datetime(year, month, 1, 0, 0, 0, tzinfo=timezone.utc)
-    end_dt = datetime(year, month, last_dom, 23, 59, 59, tzinfo=timezone.utc)
+    last_day = date(year, month, last_dom)
+    user_tz = user.preferences.timezone if user.preferences else "UTC"
+    base_ccy = (user.preferences.base_currency if user.preferences else "USD").upper()
+    ccy_info = get_account_currency_summary(db, user.id, base_ccy, account_id=account_id)
+    reporting_ccy = ccy_info["reporting_currency"]
+    acct_ccy_map = ccy_info["account_currency_map"]
 
-    q = db.query(Trade).filter(Trade.user_id == user.id, Trade.entry_time >= start_dt, Trade.entry_time <= end_dt)
+    start_dt, _ = local_day_bounds_utc(first_day, user_tz)
+    _, end_dt = local_day_bounds_utc(last_day, user_tz)
+
+    q = db.query(Trade).filter(Trade.user_id == user.id)
     if account_id:
         q = q.filter(Trade.account_id == account_id)
-    trades = q.all()
+    # Match trades whose realized close date (or entry date if open) falls within local month bounds
+    candidates = q.all()
+    trades = []
+    for t in candidates:
+        event_dt = (t.exit_time or t.entry_time) if t.status in ("closed", "partial") else t.entry_time
+        event_utc = event_dt if event_dt.tzinfo else event_dt.replace(tzinfo=timezone.utc)
+        if start_dt <= event_utc <= end_dt:
+            trades.append(t)
 
     journals = (
         db.query(JournalEntry)
@@ -66,7 +87,7 @@ def get_calendar_month(
             JournalEntry.user_id == user.id,
             JournalEntry.entry_type == "daily",
             JournalEntry.entry_date >= first_day,
-            JournalEntry.entry_date <= date(year, month, last_dom),
+            JournalEntry.entry_date <= last_day,
         )
         .all()
     )
@@ -74,11 +95,13 @@ def get_calendar_month(
 
     day_map: dict[str, dict] = defaultdict(lambda: {"net_pnl": 0.0, "gross_pnl": 0.0, "trades": 0, "wins": 0, "losses": 0})
     for t in trades:
-        dt = t.exit_time or t.entry_time
-        key = dt.date().isoformat()
-        pnl = float(t.net_pnl)
+        event_dt = (t.exit_time or t.entry_time) if t.status in ("closed", "partial") else t.entry_time
+        key = to_local_dt(event_dt, user_tz).date().isoformat()
+        src_ccy = acct_ccy_map.get(t.account_id, reporting_ccy)
+        pnl = float(convert_to_base_currency(to_decimal(t.net_pnl), src_ccy, reporting_ccy))
+        gp = float(convert_to_base_currency(to_decimal(t.gross_pnl), src_ccy, reporting_ccy))
         day_map[key]["net_pnl"] += pnl
-        day_map[key]["gross_pnl"] += float(t.gross_pnl)
+        day_map[key]["gross_pnl"] += gp
         day_map[key]["trades"] += 1
         if t.status in ("closed", "partial"):
             if pnl > 0.01:
@@ -136,6 +159,9 @@ def get_calendar_month(
     return {
         "year": year,
         "month": month,
+        "timezone": user_tz,
+        "reporting_currency": reporting_ccy,
+        "mixed_currencies": ccy_info["mixed_currencies"],
         "days": days_list,
         "summary": {
             "net_pnl": round(total_pnl, 2),
@@ -159,14 +185,20 @@ def get_daily_journal(day_str: str, user: User = Depends(get_current_user), db: 
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid date format. Use YYYY-MM-DD.")
 
-    start_dt = datetime(target_date.year, target_date.month, target_date.day, 0, 0, 0, tzinfo=timezone.utc)
-    end_dt = datetime(target_date.year, target_date.month, target_date.day, 23, 59, 59, tzinfo=timezone.utc)
-    trades = (
-        db.query(Trade)
-        .filter(Trade.user_id == user.id, Trade.entry_time >= start_dt, Trade.entry_time <= end_dt)
-        .order_by(Trade.entry_time.asc())
-        .all()
-    )
+    user_tz = user.preferences.timezone if user.preferences else "UTC"
+    base_ccy = (user.preferences.base_currency if user.preferences else "USD").upper()
+    ccy_info = get_account_currency_summary(db, user.id, base_ccy)
+    acct_ccy_map = ccy_info["account_currency_map"]
+
+    start_dt, end_dt = local_day_bounds_utc(target_date, user_tz)
+    candidates = db.query(Trade).filter(Trade.user_id == user.id).order_by(Trade.entry_time.asc()).all()
+    trades = []
+    for t in candidates:
+        event_dt = (t.exit_time or t.entry_time) if t.status in ("closed", "partial") else t.entry_time
+        event_utc = event_dt if event_dt.tzinfo else event_dt.replace(tzinfo=timezone.utc)
+        if start_dt <= event_utc <= end_dt:
+            trades.append(t)
+
     entry = (
         db.query(JournalEntry)
         .filter(
@@ -177,11 +209,20 @@ def get_daily_journal(day_str: str, user: User = Depends(get_current_user), db: 
         .first()
     )
     closed = [t for t in trades if t.status in ("closed", "partial")]
-    net_pnl = round(sum(float(t.net_pnl) for t in closed), 2)
+    net_pnl = round(
+        sum(float(convert_to_base_currency(to_decimal(t.net_pnl), acct_ccy_map.get(t.account_id, base_ccy), base_ccy)) for t in closed),
+        2,
+    )
+    gross_pnl = round(
+        sum(float(convert_to_base_currency(to_decimal(t.gross_pnl), acct_ccy_map.get(t.account_id, base_ccy), base_ccy)) for t in closed),
+        2,
+    )
     wins = sum(1 for t in closed if float(t.net_pnl) > 0.01)
 
     return {
         "date": day_str,
+        "timezone": user_tz,
+        "reporting_currency": base_ccy,
         "summary": {
             "total_trades": len(trades),
             "closed_trades": len(closed),
@@ -189,8 +230,11 @@ def get_daily_journal(day_str: str, user: User = Depends(get_current_user), db: 
             "losses": sum(1 for t in closed if float(t.net_pnl) < -0.01),
             "win_rate": round(wins / len(closed) * 100, 1) if closed else 0.0,
             "net_pnl": net_pnl,
-            "gross_pnl": round(sum(float(t.gross_pnl) for t in closed), 2),
-            "total_costs": round(sum(float(t.commissions) + float(t.fees) + float(t.swap_charges) for t in trades), 2),
+            "gross_pnl": gross_pnl,
+            "total_costs": round(
+                sum(float(abs(to_decimal(t.commissions)) + abs(to_decimal(t.fees)) - to_decimal(t.swap_charges)) for t in closed),
+                2,
+            ),
         },
         "trades": [serialize_trade(t) for t in trades],
         "entry": {

@@ -22,6 +22,12 @@ from app.core.security import (
     verify_password,
 )
 from app.models.entities import AuthToken, Subscription, TradingAccount, User, UserPreference
+from app.services.email_service import (
+    is_smtp_configured,
+    send_password_changed_notice,
+    send_password_reset_email,
+    send_verification_email,
+)
 from app.services.seed_service import create_default_templates_and_tags, seed_synthetic_demo_workspace
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
@@ -56,6 +62,11 @@ class ResetPasswordRequest(BaseModel):
 
 class VerifyEmailRequest(BaseModel):
     token: str
+
+
+class ChangePasswordRequest(BaseModel):
+    current_password: str
+    new_password: str = Field(min_length=8, max_length=128)
 
 
 class OnboardingRequest(BaseModel):
@@ -173,7 +184,10 @@ def register(payload: RegisterRequest, request: Request, response: Response, db:
     log_audit(db, user.id, "auth.register", "user", user.id, {"email": email}, ip)
 
     session = _issue_session(db, user, response)
-    if settings.ENVIRONMENT != "production" and not settings.SMTP_HOST:
+    verify_url = f"{settings.FRONTEND_URL.rstrip('/')}/verify-email?token={raw_verify}"
+    email_res = send_verification_email(email, user.full_name, verify_url)
+    session["email_delivery"] = email_res
+    if settings.ENVIRONMENT != "production" and not is_smtp_configured():
         session["dev_verification_token"] = raw_verify
     return session
 
@@ -262,16 +276,29 @@ def verify_email(payload: VerifyEmailRequest, db: Session = Depends(get_db)):
 def resend_verification(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     if user.is_email_verified:
         return {"ok": True, "message": "Email is already verified."}
+    # Invalidate older unused verification tokens
+    now = datetime.now(timezone.utc)
+    db.query(AuthToken).filter(
+        AuthToken.user_id == user.id,
+        AuthToken.token_type == "verify_email",
+        AuthToken.used_at.is_(None),
+    ).update({"used_at": now}, synchronize_session=False)
     raw = generate_one_time_token()
     db.add(AuthToken(
         user_id=user.id,
         token_hash=hash_token(raw),
         token_type="verify_email",
-        expires_at=datetime.now(timezone.utc) + timedelta(hours=24),
+        expires_at=now + timedelta(hours=24),
     ))
     db.commit()
-    resp = {"ok": True, "message": "Verification token generated."}
-    if settings.ENVIRONMENT != "production" and not settings.SMTP_HOST:
+    verify_url = f"{settings.FRONTEND_URL.rstrip('/')}/verify-email?token={raw}"
+    email_res = send_verification_email(user.email, user.full_name, verify_url)
+    resp = {
+        "ok": True,
+        "message": "Verification email sent." if email_res["sent"] else "Verification token generated (SMTP not configured).",
+        "email_delivery": email_res,
+    }
+    if settings.ENVIRONMENT != "production" and not is_smtp_configured():
         resp["dev_verification_token"] = raw
     return resp
 
@@ -281,22 +308,32 @@ def forgot_password(payload: ForgotPasswordRequest, db: Session = Depends(get_db
     user = db.query(User).filter(User.email == payload.email.lower().strip()).first()
     resp: dict = {"ok": True, "message": "If an account exists for that email, a password reset link has been sent."}
     if user:
+        now = datetime.now(timezone.utc)
+        db.query(AuthToken).filter(
+            AuthToken.user_id == user.id,
+            AuthToken.token_type == "reset_password",
+            AuthToken.used_at.is_(None),
+        ).update({"used_at": now}, synchronize_session=False)
         raw = generate_one_time_token()
         db.add(AuthToken(
             user_id=user.id,
             token_hash=hash_token(raw),
             token_type="reset_password",
-            expires_at=datetime.now(timezone.utc) + timedelta(hours=2),
+            expires_at=now + timedelta(hours=2),
         ))
         log_audit(db, user.id, "auth.forgot_password", "user", user.id)
         db.commit()
-        if settings.ENVIRONMENT != "production" and not settings.SMTP_HOST:
+        reset_url = f"{settings.FRONTEND_URL.rstrip('/')}/reset-password?token={raw}"
+        email_res = send_password_reset_email(user.email, user.full_name, reset_url)
+        resp["email_delivery_status"] = email_res["status"]
+        if settings.ENVIRONMENT != "production" and not is_smtp_configured():
             resp["dev_reset_token"] = raw
     return resp
 
 
 @router.post("/reset-password")
 def reset_password(payload: ResetPasswordRequest, db: Session = Depends(get_db)):
+    now = datetime.now(timezone.utc)
     record = (
         db.query(AuthToken)
         .filter(
@@ -306,16 +343,49 @@ def reset_password(payload: ResetPasswordRequest, db: Session = Depends(get_db))
         )
         .first()
     )
-    if not record or record.expires_at.replace(tzinfo=timezone.utc) < datetime.now(timezone.utc):
+    if not record or record.expires_at.replace(tzinfo=timezone.utc) < now:
         raise HTTPException(status_code=400, detail="Invalid or expired password reset token.")
     user = db.query(User).filter(User.id == record.user_id).first()
     if not user:
         raise HTTPException(status_code=404, detail="User not found.")
     user.password_hash = hash_password(payload.new_password)
-    record.used_at = datetime.now(timezone.utc)
-    log_audit(db, user.id, "auth.reset_password", "user", user.id)
+    record.used_at = now
+    # Security: revoke ALL active refresh tokens for this user after password reset!
+    revoked = db.query(AuthToken).filter(
+        AuthToken.user_id == user.id,
+        AuthToken.token_type == "refresh",
+        AuthToken.used_at.is_(None),
+    ).update({"used_at": now}, synchronize_session=False)
+    log_audit(db, user.id, "auth.reset_password", "user", user.id, {"revoked_sessions": revoked})
     db.commit()
-    return {"ok": True, "message": "Password updated successfully."}
+    email_res = send_password_changed_notice(user.email, user.full_name)
+    return {
+        "ok": True,
+        "message": "Password updated successfully. Active sessions have been signed out.",
+        "revoked_sessions": revoked,
+        "email_delivery_status": email_res["status"],
+    }
+
+
+@router.post("/change-password")
+def change_password(
+    payload: ChangePasswordRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    if not user.password_hash or not verify_password(payload.current_password, user.password_hash):
+        raise HTTPException(status_code=400, detail="Current password is incorrect.")
+    now = datetime.now(timezone.utc)
+    user.password_hash = hash_password(payload.new_password)
+    revoked = db.query(AuthToken).filter(
+        AuthToken.user_id == user.id,
+        AuthToken.token_type == "refresh",
+        AuthToken.used_at.is_(None),
+    ).update({"used_at": now}, synchronize_session=False)
+    log_audit(db, user.id, "auth.change_password", "user", user.id, {"revoked_sessions": revoked})
+    db.commit()
+    send_password_changed_notice(user.email, user.full_name)
+    return {"ok": True, "message": "Password changed and active sessions revoked.", "revoked_sessions": revoked}
 
 
 @router.get("/oauth/google/status")

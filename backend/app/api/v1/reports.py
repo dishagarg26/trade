@@ -9,20 +9,28 @@ from sqlalchemy.orm import Session, joinedload
 
 from app.api.v1.helpers import (
     build_filtered_trades_query,
+    convert_to_base_currency,
+    get_account_currency_summary,
     get_initial_balance_and_flows,
+    to_local_dt,
     trades_to_records,
 )
 from app.core.database import get_db
 from app.core.deps import get_current_user
 from app.models.entities import Strategy, Trade, TradeTag, TradingAccount, User
-from app.services.math_engine import compute_portfolio_metrics
+from app.services.math_engine import compute_portfolio_metrics, to_decimal
 
 router = APIRouter(prefix="/reports", tags=["Reports & Analytics"])
 
 DOW_NAMES = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
 
 
-def _agg_bucket(items: list[Trade], key_fn) -> list[dict]:
+def _agg_bucket(
+    items: list[Trade],
+    key_fn,
+    acct_ccy_map: Optional[dict[str, str]] = None,
+    reporting_ccy: Optional[str] = None,
+) -> list[dict]:
     buckets: dict[str, dict] = defaultdict(lambda: {
         "trades": 0, "wins": 0, "losses": 0, "gross_pnl": 0.0, "net_pnl": 0.0,
         "costs": 0.0, "gross_profit": 0.0, "gross_loss": 0.0, "r_list": [], "durations": [],
@@ -33,9 +41,12 @@ def _agg_bucket(items: list[Trade], key_fn) -> list[dict]:
         keys = key_fn(t)
         if not isinstance(keys, list):
             keys = [keys]
-        pnl = float(t.net_pnl)
-        gp = float(t.gross_pnl)
-        cost = float(t.commissions) + float(t.fees) + float(t.swap_charges)
+        src_ccy = (acct_ccy_map or {}).get(t.account_id, reporting_ccy or "USD")
+        dst_ccy = reporting_ccy or src_ccy
+        pnl = float(convert_to_base_currency(to_decimal(t.net_pnl), src_ccy, dst_ccy))
+        gp = float(convert_to_base_currency(to_decimal(t.gross_pnl), src_ccy, dst_ccy))
+        cost_native = abs(to_decimal(t.commissions)) + abs(to_decimal(t.fees)) - to_decimal(t.swap_charges)
+        cost = float(convert_to_base_currency(cost_native, src_ccy, dst_ccy))
         for k in keys:
             b = buckets[str(k)]
             b["trades"] += 1
@@ -91,8 +102,19 @@ def get_reports_overview(
         direction=direction, date_from=date_from, date_to=date_to, include_demo=include_demo,
     )
     trades = q.options(joinedload(Trade.tag_links).joinedload(TradeTag.tag)).all()
-    init_bal, flows = get_initial_balance_and_flows(db, user.id, account_id)
-    overall = compute_portfolio_metrics(trades_to_records(trades), init_bal, flows)
+    user_tz = user.preferences.timezone if user.preferences else "UTC"
+    base_ccy = (user.preferences.base_currency if user.preferences else "USD").upper()
+    ccy_info = get_account_currency_summary(db, user.id, base_ccy, account_id=account_id)
+    reporting_ccy = ccy_info["reporting_currency"]
+    acct_ccy_map = ccy_info["account_currency_map"]
+
+    init_bal, flows = get_initial_balance_and_flows(db, user.id, account_id, base_currency=reporting_ccy)
+    overall = compute_portfolio_metrics(
+        trades_to_records(trades, account_currencies=acct_ccy_map, base_currency=reporting_ccy),
+        init_bal,
+        flows,
+        display_tz=user_tz,
+    )
 
     strategies = {s.id: s.name for s in db.query(Strategy).filter(Strategy.user_id == user.id).all()}
     accounts = {a.id: a.name for a in db.query(TradingAccount).filter(TradingAccount.user_id == user.id).all()}
@@ -146,33 +168,43 @@ def get_reports_overview(
         for t in trades if t.status in ("closed", "partial")
     ]
 
-    # Heatmap: day of week × hour of day
+    # Heatmap: day of week × hour of day (strictly in user's preferred timezone)
     heat_map: dict[tuple[int, int], float] = defaultdict(float)
     for t in trades:
         if t.status in ("closed", "partial"):
-            heat_map[(t.entry_time.weekday(), t.entry_time.hour)] += float(t.net_pnl)
+            local_et = to_local_dt(t.entry_time, user_tz)
+            src_ccy = acct_ccy_map.get(t.account_id, reporting_ccy)
+            pnl_conv = float(convert_to_base_currency(to_decimal(t.net_pnl), src_ccy, reporting_ccy))
+            heat_map[(local_et.weekday(), local_et.hour)] += pnl_conv
     heatmap = [
         {"day": DOW_NAMES[d][:3], "hour": h, "net_pnl": round(v, 2)}
         for (d, h), v in sorted(heat_map.items())
     ]
 
     return {
+        "timezone": user_tz,
+        "currency_summary": {
+            "reporting_currency": reporting_ccy,
+            "account_currencies": ccy_info["account_currencies"],
+            "mixed_currencies": ccy_info["mixed_currencies"],
+            "fx_rates_source": ccy_info["fx_rates_source"],
+        },
         "overall": overall,
-        "by_symbol": _agg_bucket(trades, lambda t: t.symbol),
-        "by_strategy": _agg_bucket(trades, lambda t: strategies.get(t.strategy_id or "", "Unassigned")),
-        "by_time_of_day": sorted(_agg_bucket(trades, lambda t: f"{t.entry_time.hour:02d}:00"), key=lambda x: x["label"]),
-        "by_day_of_week": _agg_bucket(trades, lambda t: DOW_NAMES[t.entry_time.weekday()]),
-        "by_month": sorted(_agg_bucket(trades, lambda t: (t.exit_time or t.entry_time).strftime("%Y-%m")), key=lambda x: x["label"]),
-        "by_session": _agg_bucket(trades, lambda t: t.trading_session or "regular"),
-        "by_direction": _agg_bucket(trades, lambda t: t.direction.title()),
-        "by_asset_class": _agg_bucket(trades, lambda t: t.asset_class),
-        "by_duration": _agg_bucket(trades, _dur_bucket),
-        "by_size": _agg_bucket(trades, _size_bucket),
-        "by_r_multiple": _agg_bucket(trades, _rr_bucket),
-        "by_mistake": _agg_bucket(trades, lambda t: t.mistakes if t.mistakes else ["No Mistake"]),
-        "by_emotion": _agg_bucket(trades, lambda t: t.emotions if t.emotions else ([t.emotional_state] if t.emotional_state else ["Untagged"])),
-        "by_tag": _agg_bucket(trades, lambda t: [tl.tag.name for tl in t.tag_links if tl.tag] or ["Untagged"]),
-        "by_account": _agg_bucket(trades, lambda t: accounts.get(t.account_id, "Unknown")),
+        "by_symbol": _agg_bucket(trades, lambda t: t.symbol, acct_ccy_map, reporting_ccy),
+        "by_strategy": _agg_bucket(trades, lambda t: strategies.get(t.strategy_id or "", "Unassigned"), acct_ccy_map, reporting_ccy),
+        "by_time_of_day": sorted(_agg_bucket(trades, lambda t: f"{to_local_dt(t.entry_time, user_tz).hour:02d}:00", acct_ccy_map, reporting_ccy), key=lambda x: x["label"]),
+        "by_day_of_week": _agg_bucket(trades, lambda t: DOW_NAMES[to_local_dt(t.entry_time, user_tz).weekday()], acct_ccy_map, reporting_ccy),
+        "by_month": sorted(_agg_bucket(trades, lambda t: to_local_dt(t.exit_time or t.entry_time, user_tz).strftime("%Y-%m"), acct_ccy_map, reporting_ccy), key=lambda x: x["label"]),
+        "by_session": _agg_bucket(trades, lambda t: t.trading_session or "regular", acct_ccy_map, reporting_ccy),
+        "by_direction": _agg_bucket(trades, lambda t: t.direction.title(), acct_ccy_map, reporting_ccy),
+        "by_asset_class": _agg_bucket(trades, lambda t: t.asset_class, acct_ccy_map, reporting_ccy),
+        "by_duration": _agg_bucket(trades, _dur_bucket, acct_ccy_map, reporting_ccy),
+        "by_size": _agg_bucket(trades, _size_bucket, acct_ccy_map, reporting_ccy),
+        "by_r_multiple": _agg_bucket(trades, _rr_bucket, acct_ccy_map, reporting_ccy),
+        "by_mistake": _agg_bucket(trades, lambda t: t.mistakes if t.mistakes else ["No Mistake"], acct_ccy_map, reporting_ccy),
+        "by_emotion": _agg_bucket(trades, lambda t: t.emotions if t.emotions else ([t.emotional_state] if t.emotional_state else ["Untagged"]), acct_ccy_map, reporting_ccy),
+        "by_tag": _agg_bucket(trades, lambda t: [tl.tag.name for tl in t.tag_links if tl.tag] or ["Untagged"], acct_ccy_map, reporting_ccy),
+        "by_account": _agg_bucket(trades, lambda t: accounts.get(t.account_id, "Unknown"), acct_ccy_map, reporting_ccy),
         "costs_breakdown": {
             "commissions": overall["total_commissions"],
             "fees": overall["total_fees"],
