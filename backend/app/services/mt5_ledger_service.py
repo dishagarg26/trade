@@ -625,6 +625,32 @@ def ingest_canonical_broker_deals(
                 Trade.account_id == acct.id,
                 Trade.dedup_hash == dh,
             ).first()
+            upgraded_from_legacy = False
+            if not existing_trade:
+                # Backward-compatible v2.0 -> v3.0 upgrade lookup (prevents duplicating historical MT5 trades!)
+                legacy_ext_ids = [f"{conn.broker_code}-deal-{l.deal_id}" for l in seg.legs if ":rev" not in l.deal_id]
+                legacy_ext_ids.append(f"{conn.broker_code}-open-{seg.position_id}")
+                existing_trade = (
+                    db.query(Trade)
+                    .filter(
+                        Trade.account_id == acct.id,
+                        Trade.user_id == conn.user_id,
+                        Trade.external_id.in_(legacy_ext_ids),
+                    )
+                    .first()
+                )
+                if not existing_trade and seg.segment_key == seg.position_id:
+                    existing_trade = (
+                        db.query(Trade)
+                        .filter(
+                            Trade.account_id == acct.id,
+                            Trade.user_id == conn.user_id,
+                            Trade.notes.like(f"{conn.broker_code.upper()} position #{seg.position_id} %"),
+                        )
+                        .first()
+                    )
+                if existing_trade:
+                    upgraded_from_legacy = True
             deal_ids_note = ",".join(l.deal_id for l in seg.legs)
 
             if existing_trade:
@@ -644,6 +670,7 @@ def ingest_canonical_broker_deals(
                 existing_trade.net_pnl = seg.net_pnl
                 existing_trade.holding_duration_seconds = seg.holding_duration_seconds
                 existing_trade.external_id = seg.external_id
+                existing_trade.dedup_hash = dh  # atomically upgrade legacy hash -> canonical hash
                 trade_obj = existing_trade
                 trades_updated += 1
             else:
@@ -685,6 +712,20 @@ def ingest_canonical_broker_deals(
                     if not trade_obj:
                         continue
                     trades_updated += 1
+
+            # Remove legacy synthetic ':in'/':out' execution rows when upgrading a v2.0 trade to canonical deals
+            if upgraded_from_legacy:
+                legacy_exec_ids = [
+                    f"{conn.broker_code}-deal-{l.deal_id}:in" for l in seg.legs
+                ] + [
+                    f"{conn.broker_code}-deal-{l.deal_id}:out" for l in seg.legs
+                ] + [
+                    f"{conn.broker_code}-open-{seg.position_id}:in"
+                ]
+                db.query(TradeExecution).filter(
+                    TradeExecution.trade_id == trade_obj.id,
+                    TradeExecution.external_exec_id.in_(legacy_exec_ids),
+                ).delete(synchronize_session=False)
 
             # Upsert exact canonical TradeExecution legs keyed by external_exec_id
             for leg in seg.legs:

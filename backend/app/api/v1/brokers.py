@@ -294,6 +294,21 @@ def _persist_normalized_trades(
         if dh in existing_hashes:
             skipped += 1
             continue
+        # Compatibility guard: if a legacy v2.0 `mt5-deal-<ticket>` payload arrives for a trade
+        # already upgraded to canonical `mt5-pos-<pos_id>`, recognize its canonical deal execution & skip!
+        if ext_id.startswith(f"{conn.broker_code}-deal-"):
+            raw_ticket = ext_id.split("-deal-", 1)[1]
+            already_canon = (
+                db.query(TradeExecution.id)
+                .filter(
+                    TradeExecution.user_id == conn.user_id,
+                    TradeExecution.external_exec_id == f"{conn.broker_code}:deal:{raw_ticket}",
+                )
+                .first()
+            )
+            if already_canon:
+                skipped += 1
+                continue
         existing_hashes.add(dh)
 
         entry_dt = _parse_iso_utc(item.get("entry_time"))

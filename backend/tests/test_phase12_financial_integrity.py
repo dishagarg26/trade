@@ -406,3 +406,93 @@ def test_12_email_delivery_status_and_reset_revokes_refresh_tokens():
     # New password works!
     login_ok = client.post("/api/v1/auth/login", json={"email": "p12.mail@example.com", "password": "NewStrongPass999!"})
     assert login_ok.status_code == 200
+
+
+def test_v2_to_v3_upgrade_and_coexistence_zero_duplicates_preserves_metadata():
+    """Critical pre-production regression test matching real Vantage MT5 v2.0 rows."""
+    h, aid, _ = _register_and_account("p12.v2v3@example.com", init_bal=500.0)
+    cid, bkey = _create_mt5_conn(h, aid, login="35084045", server="VantageMarkets-Live 15")
+
+    # 1. Create a strategy & tag so we verify they are 100% preserved during upgrade
+    strat = client.post("/api/v1/strategies", headers=h, json={"name": "Gold Breakout"}).json()
+    tag = client.post("/api/v1/tags", headers=h, json={"name": "A-Setup", "category": "setup"}).json()
+
+    # 2. Simulate Bridge Agent v2.0 historical import (exact production format!)
+    legacy_trade = {
+        "external_id": "mt5-deal-129206425",
+        "symbol": "XAUUSD",
+        "asset_class": "forex",
+        "direction": "long",
+        "status": "closed",
+        "entry_time": "2026-12-21T09:00:00Z",
+        "exit_time": "2026-12-21T09:30:00Z",
+        "entry_price": "2620.00",
+        "exit_price": "2614.81",
+        "quantity": "0.01",
+        "commissions": "0.0",
+        "fees": "0.0",
+        "swap_charges": "0.0",
+        "gross_pnl": "-5.19",
+        "net_pnl": "-5.19",
+        "exchange": "MT5",
+        "notes": "MT5 position #138565529 (deals: 129205224,129206425)",
+    }
+    r_v2 = client.post("/api/v1/brokers/ingest", headers={"X-Bridge-Key": bkey}, json={
+        "source": "mt5_python_agent", "agent_version": "2.0.0",
+        "account_metrics": {"login": "35084045", "server": "VantageMarkets-Live 15", "balance": 494.81, "equity": 494.81, "currency": "USD"},
+        "trades": [legacy_trade],
+    })
+    assert r_v2.status_code == 200 and r_v2.json()["imported_count"] == 1
+    trades_before = client.get("/api/v1/trades", headers=h).json()["items"]
+    assert len(trades_before) == 1
+    tid = trades_before[0]["id"]
+
+    # Attach user metadata (strategy, tag, custom note, rating)
+    client.patch(f"/api/v1/trades/{tid}", headers=h, json={
+        "strategy_id": strat["id"], "notes": "Keep my XAUUSD review!", "trade_rating": 4, "tag_ids": [tag["id"]],
+    })
+
+    # 3. Now Bridge Agent v3.0 sends the exact same position as canonical raw `deals`
+    r_v3 = client.post("/api/v1/brokers/ingest", headers={"X-Bridge-Key": bkey}, json={
+        "source": "mt5_python_agent", "agent_version": "3.0.0",
+        "account_metrics": {"login": "35084045", "server": "VantageMarkets-Live 15", "balance": 494.81, "equity": 494.81, "currency": "USD"},
+        "deals": [
+            {"broker_deal_id": "129205224", "position_id": "138565529", "symbol": "XAUUSD", "deal_type": 0, "entry_type": 0, "executed_at": "2026-12-21T09:00:00Z", "price": "2620.00", "volume": "0.01", "commission": "0", "swap": "0", "profit": "0"},
+            {"broker_deal_id": "129206425", "position_id": "138565529", "symbol": "XAUUSD", "deal_type": 1, "entry_type": 1, "executed_at": "2026-12-21T09:30:00Z", "price": "2614.81", "volume": "0.01", "commission": "0", "swap": "0", "profit": "-5.19"},
+        ],
+    })
+    assert r_v3.status_code == 200
+    assert r_v3.json()["trades_created"] == 0
+    assert r_v3.json()["trades_updated"] == 1
+
+    # Verify ZERO duplicates, canonical upgrade, EXACTLY 2 executions, and ALL metadata preserved!
+    trades_after = client.get("/api/v1/trades", headers=h).json()["items"]
+    assert len(trades_after) == 1
+    td = client.get(f"/api/v1/trades/{tid}", headers=h).json()
+    assert td["external_id"] == "mt5-pos-138565529"
+    assert td["strategy_id"] == strat["id"]
+    assert td["notes"] == "Keep my XAUUSD review!"
+    assert td["trade_rating"] == 4
+    assert any(t["id"] == tag["id"] for t in td["tags"])
+    assert len(td["executions"]) == 2
+
+    # Account balance NOT double-counted (500.00 - 5.19 = 494.81)
+    accts = client.get("/api/v1/accounts", headers=h).json()
+    my_acct = next(a for a in accts if a["id"] == aid)
+    assert abs(float(my_acct["current_balance"]) - 494.81) < 0.01
+
+    # 4. Coexistence check: old Bridge Agent v2.0 re-sending mt5-deal-129206425 MUST be skipped!
+    r_v2_again = client.post("/api/v1/brokers/ingest", headers={"X-Bridge-Key": bkey}, json={
+        "source": "mt5_python_agent", "agent_version": "2.0.0",
+        "account_metrics": {"login": "35084045", "server": "VantageMarkets-Live 15", "balance": 494.81},
+        "trades": [legacy_trade],
+    })
+    assert r_v2_again.status_code == 200
+    assert r_v2_again.json()["imported_count"] == 0
+    assert r_v2_again.json()["skipped_duplicates"] == 1
+    assert len(client.get("/api/v1/trades", headers=h).json()["items"]) == 1
+
+    # Verify reconciliation report matches exactly
+    rec = client.get(f"/api/v1/brokers/connections/{cid}/reconcile", headers=h).json()
+    assert rec["is_reconciled"] is True
+    assert abs(rec["balance_drift"]) < 0.01
