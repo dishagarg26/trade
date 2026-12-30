@@ -2,7 +2,7 @@
 
 import React, { useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { ResponsiveContainer, AreaChart, Area, Tooltip } from "recharts";
+import { ResponsiveContainer, AreaChart, Area, BarChart, Bar, XAxis, YAxis, CartesianGrid, Cell, Tooltip } from "recharts";
 import { Plus, Trash2, CheckCircle2, AlertTriangle } from "lucide-react";
 import { apiFetch } from "@/lib/api";
 import { useAppStore } from "@/lib/store";
@@ -33,6 +33,11 @@ export default function StrategiesPage() {
     queryFn: () => apiFetch("/api/v1/strategies"),
   });
 
+  const { data: comparison } = useQuery({
+    queryKey: ["strategies-comparison"],
+    queryFn: () => apiFetch("/api/v1/strategies/comparison"),
+  });
+
   const createMut = useMutation({
     mutationFn: () =>
       apiFetch("/api/v1/strategies", {
@@ -58,6 +63,7 @@ export default function StrategiesPage() {
       toast({ title: "Playbook created" });
       setOpen(false);
       qc.invalidateQueries({ queryKey: ["strategies"] });
+      qc.invalidateQueries({ queryKey: ["strategies-comparison"] });
     },
   });
 
@@ -66,6 +72,7 @@ export default function StrategiesPage() {
     onSuccess: () => {
       toast({ title: "Strategy deleted" });
       qc.invalidateQueries({ queryKey: ["strategies"] });
+      qc.invalidateQueries({ queryKey: ["strategies-comparison"] });
     },
   });
 
@@ -80,6 +87,64 @@ export default function StrategiesPage() {
           <Plus className="h-3.5 w-3.5" /> New Playbook
         </Button>
       </div>
+
+      {comparison?.strategies?.length > 0 && (
+        <Card>
+          <CardHeader><CardTitle>Setup Performance &amp; Adherence Comparison</CardTitle></CardHeader>
+          <CardContent className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+            <div className="lg:col-span-5 h-56">
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={comparison.strategies}>
+                  <CartesianGrid strokeDasharray="3 3" stroke="rgba(148,163,184,0.12)" />
+                  <XAxis dataKey="name" tick={{ fontSize: 10 }} />
+                  <YAxis tick={{ fontSize: 10 }} />
+                  <Tooltip formatter={(val: any) => formatCurrency(Number(val), currency, true)} />
+                  <Bar dataKey="net_pnl" name="Net P&L" radius={[6, 6, 0, 0]}>
+                    {comparison.strategies.map((entry: any) => (
+                      <Cell key={entry.id} fill={entry.net_pnl >= 0 ? "#10B981" : "#EF4444"} />
+                    ))}
+                  </Bar>
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+            <div className="lg:col-span-7 overflow-x-auto text-xs">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-border text-[10px] text-muted">
+                    <th className="py-1.5 pr-2">Playbook</th>
+                    <th className="py-1.5 px-2 text-right">Trades</th>
+                    <th className="py-1.5 px-2 text-right">WR</th>
+                    <th className="py-1.5 px-2 text-right">Net P&amp;L</th>
+                    <th className="py-1.5 px-2 text-right">PF</th>
+                    <th className="py-1.5 px-2 text-right">Avg R</th>
+                    <th className="py-1.5 pl-2 text-right">Adherence</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {comparison.strategies.map((row: any) => (
+                    <tr key={row.id} className="border-b border-border">
+                      <td className="py-1.5 pr-2 font-medium flex items-center gap-2">
+                        <span className="h-2.5 w-2.5 rounded-full shrink-0" style={{ background: row.color }} />
+                        <span className="truncate max-w-[140px]">{row.name}</span>
+                      </td>
+                      <td className="py-1.5 px-2 text-right font-mono">{row.closed_trades}</td>
+                      <td className="py-1.5 px-2 text-right font-mono">{row.win_rate}%</td>
+                      <td className={cn("py-1.5 px-2 text-right font-mono font-semibold", pnlClass(row.net_pnl))}>
+                        {formatCurrency(row.net_pnl, currency, true)}
+                      </td>
+                      <td className="py-1.5 px-2 text-right font-mono">{row.profit_factor ?? "∞"}</td>
+                      <td className="py-1.5 px-2 text-right font-mono">{row.avg_r_multiple ?? "—"}</td>
+                      <td className="py-1.5 pl-2 text-right font-mono">
+                        {row.adherence_pct !== null ? `${row.adherence_pct}%` : "—"}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </CardContent>
+        </Card>
+      )}
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         {strategies.map((s: any) => (

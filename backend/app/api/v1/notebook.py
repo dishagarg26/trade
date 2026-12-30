@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.deps import get_current_user
-from app.models.entities import JournalEntry, NotebookFolder, User
+from app.models.entities import JournalEntry, JournalTemplate, NotebookFolder, Strategy, Trade, TradingAccount, User
 
 router = APIRouter(prefix="/notebook", tags=["Notebook"])
 
@@ -30,10 +30,12 @@ class NoteCreate(BaseModel):
     account_id: Optional[str] = None
     strategy_id: Optional[str] = None
     trade_id: Optional[str] = None
+    template_id: Optional[str] = None
     entry_date: Optional[date] = None
     checklist_json: list = []
     tags_json: list = []
     is_pinned: bool = False
+    is_favorite: bool = False
 
 
 class NoteUpdate(BaseModel):
@@ -48,6 +50,7 @@ class NoteUpdate(BaseModel):
     checklist_json: Optional[list] = None
     tags_json: Optional[list] = None
     is_pinned: Optional[bool] = None
+    is_favorite: Optional[bool] = None
 
 
 def _serialize_note(n: JournalEntry) -> dict:
@@ -57,6 +60,7 @@ def _serialize_note(n: JournalEntry) -> dict:
         "account_id": n.account_id,
         "strategy_id": n.strategy_id,
         "trade_id": n.trade_id,
+        "template_id": n.template_id,
         "entry_type": n.entry_type,
         "entry_date": n.entry_date.isoformat() if n.entry_date else None,
         "title": n.title,
@@ -66,7 +70,9 @@ def _serialize_note(n: JournalEntry) -> dict:
         "post_market_review": n.post_market_review,
         "checklist_json": n.checklist_json or [],
         "tags_json": n.tags_json or [],
+        "attachments_json": n.attachments_json or [],
         "is_pinned": n.is_pinned,
+        "is_favorite": bool(getattr(n, "is_favorite", False)),
         "created_at": n.created_at.isoformat() if n.created_at else None,
         "updated_at": n.updated_at.isoformat() if n.updated_at else None,
     }
@@ -80,6 +86,10 @@ def list_folders(user: User = Depends(get_current_user), db: Session = Depends(g
 
 @router.post("/folders", status_code=status.HTTP_201_CREATED)
 def create_folder(payload: FolderCreate, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    if payload.parent_id:
+        parent = db.query(NotebookFolder.id).filter(NotebookFolder.id == payload.parent_id, NotebookFolder.user_id == user.id).first()
+        if not parent:
+            raise HTTPException(status_code=404, detail="Parent folder not found.")
     folder = NotebookFolder(user_id=user.id, name=payload.name.strip(), parent_id=payload.parent_id, color=payload.color)
     db.add(folder)
     db.commit()
@@ -103,6 +113,8 @@ def list_notes(
     entry_type: Optional[str] = None,
     trade_id: Optional[str] = None,
     strategy_id: Optional[str] = None,
+    favorites_only: bool = False,
+    tag: Optional[str] = None,
     search: Optional[str] = None,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -116,16 +128,41 @@ def list_notes(
         q = q.filter(JournalEntry.trade_id == trade_id)
     if strategy_id:
         q = q.filter(JournalEntry.strategy_id == strategy_id)
+    if favorites_only:
+        q = q.filter(JournalEntry.is_favorite.is_(True))
     if search:
         like = f"%{search.strip()}%"
         q = q.filter(or_(JournalEntry.title.ilike(like), JournalEntry.content.ilike(like), JournalEntry.lessons_learned.ilike(like)))
-    rows = q.order_by(JournalEntry.is_pinned.desc(), JournalEntry.updated_at.desc()).all()
+    rows = q.order_by(JournalEntry.is_favorite.desc(), JournalEntry.is_pinned.desc(), JournalEntry.updated_at.desc()).all()
+    if tag and tag.strip():
+        needle = tag.strip().lower()
+        rows = [n for n in rows if any(needle == str(t).lower() for t in (n.tags_json or []))]
     return [_serialize_note(n) for n in rows]
+
+
+def _verify_note_links(db: Session, user_id: str, data: dict) -> None:
+    if data.get("folder_id"):
+        if not db.query(NotebookFolder.id).filter(NotebookFolder.id == data["folder_id"], NotebookFolder.user_id == user_id).first():
+            raise HTTPException(status_code=404, detail="Folder not found.")
+    if data.get("trade_id"):
+        if not db.query(Trade.id).filter(Trade.id == data["trade_id"], Trade.user_id == user_id).first():
+            raise HTTPException(status_code=404, detail="Trade not found.")
+    if data.get("strategy_id"):
+        if not db.query(Strategy.id).filter(Strategy.id == data["strategy_id"], Strategy.user_id == user_id).first():
+            raise HTTPException(status_code=404, detail="Strategy not found.")
+    if data.get("account_id"):
+        if not db.query(TradingAccount.id).filter(TradingAccount.id == data["account_id"], TradingAccount.user_id == user_id).first():
+            raise HTTPException(status_code=404, detail="Account not found.")
+    if data.get("template_id"):
+        if not db.query(JournalTemplate.id).filter(JournalTemplate.id == data["template_id"], JournalTemplate.user_id == user_id).first():
+            raise HTTPException(status_code=404, detail="Template not found.")
 
 
 @router.post("/notes", status_code=status.HTTP_201_CREATED)
 def create_note(payload: NoteCreate, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    note = JournalEntry(user_id=user.id, **payload.model_dump())
+    data = payload.model_dump()
+    _verify_note_links(db, user.id, data)
+    note = JournalEntry(user_id=user.id, **data)
     db.add(note)
     db.commit()
     db.refresh(note)
@@ -137,11 +174,43 @@ def update_note(note_id: str, payload: NoteUpdate, user: User = Depends(get_curr
     note = db.query(JournalEntry).filter(JournalEntry.id == note_id, JournalEntry.user_id == user.id).first()
     if not note:
         raise HTTPException(status_code=404, detail="Note not found.")
-    for k, v in payload.model_dump(exclude_unset=True).items():
+    data = payload.model_dump(exclude_unset=True)
+    _verify_note_links(db, user.id, data)
+    for k, v in data.items():
         setattr(note, k, v)
     db.commit()
     db.refresh(note)
     return _serialize_note(note)
+
+
+@router.post("/notes/{note_id}/duplicate", status_code=status.HTTP_201_CREATED)
+def duplicate_note(note_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    orig = db.query(JournalEntry).filter(JournalEntry.id == note_id, JournalEntry.user_id == user.id).first()
+    if not orig:
+        raise HTTPException(status_code=404, detail="Note not found.")
+    copy = JournalEntry(
+        user_id=user.id,
+        folder_id=orig.folder_id,
+        account_id=orig.account_id,
+        strategy_id=orig.strategy_id,
+        trade_id=orig.trade_id,
+        template_id=orig.template_id,
+        entry_type=orig.entry_type,
+        entry_date=orig.entry_date,
+        title=f"{orig.title} (Copy)"[:200],
+        content=orig.content,
+        pre_market_plan=orig.pre_market_plan,
+        daily_goals=orig.daily_goals,
+        post_market_review=orig.post_market_review,
+        checklist_json=list(orig.checklist_json or []),
+        tags_json=list(orig.tags_json or []),
+        is_pinned=False,
+        is_favorite=False,
+    )
+    db.add(copy)
+    db.commit()
+    db.refresh(copy)
+    return _serialize_note(copy)
 
 
 @router.delete("/notes/{note_id}")
