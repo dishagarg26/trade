@@ -64,6 +64,7 @@ import {
   sessionLabel,
 } from "@/lib/utils";
 import { TradeTargetWidget } from "@/components/targets/TradeTargetWidget";
+import { TradingRulesCard } from "@/components/dashboard/TradingRulesCard";
 
 interface WidgetCfg {
   id: string;
@@ -714,6 +715,9 @@ export default function DashboardPage() {
           </Button>
         </div>
       </Card>
+
+      {/* Informational 2027 Trading Rules & Discipline Card */}
+      <TradingRulesCard />
 
       {isLoading ? (
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
