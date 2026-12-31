@@ -61,7 +61,7 @@ const FREQUENCIES = [
   { value: "weekly", label: "Weekly" },
 ];
 
-const PRESET_COLORS = ["#6366F1", "#10B981", "#F59E0B", "#EC4899", "#06B6D4", "#8B5CF6"];
+const PRESET_COLORS = ["#00D9C0", "#22C55E", "#F59E0B", "#38BDF8", "#94A3B8", "#EF4444"];
 
 function todayIso(): string {
   const d = new Date();
@@ -88,7 +88,7 @@ export default function ProgressPage() {
     category: "discipline",
     frequency: "daily",
     weight: 10,
-    color: "#6366F1",
+    color: "#00D9C0",
   });
 
   const { data: accounts = [] } = useQuery({
@@ -165,7 +165,7 @@ export default function ProgressPage() {
 
   const openCreate = () => {
     setEditingHabit(null);
-    setForm({ title: "", description: "", category: "discipline", frequency: "daily", weight: 10, color: "#6366F1" });
+    setForm({ title: "", description: "", category: "discipline", frequency: "daily", weight: 10, color: "#00D9C0" });
     setModalOpen(true);
   };
 
@@ -177,16 +177,16 @@ export default function ProgressPage() {
       category: h.category || "discipline",
       frequency: h.frequency || "daily",
       weight: h.weight || 10,
-      color: h.color || "#6366F1",
+      color: h.color || "#00D9C0",
     });
     setModalOpen(true);
   };
 
   const heatColor = (pct: number, hasRoutine: boolean) => {
-    if (pct >= 100) return "bg-emerald-500 text-white border-emerald-500";
-    if (pct >= 60) return "bg-emerald-500/40 border-emerald-500/50 text-foreground";
-    if (pct >= 30 || hasRoutine) return "bg-indigo-500/30 border-indigo-500/50 text-foreground";
-    if (pct > 0) return "bg-amber-500/25 border-amber-500/40 text-foreground";
+    if (pct >= 100) return "bg-[#22C55E] text-[#052E16] border-[#22C55E]";
+    if (pct >= 60) return "bg-[#22C55E]/35 border-[#22C55E]/50 text-foreground";
+    if (pct >= 30 || hasRoutine) return "bg-[#00D9C0]/25 border-[#00D9C0]/45 text-foreground";
+    if (pct > 0) return "bg-[#F59E0B]/25 border-[#F59E0B]/40 text-foreground";
     return "bg-canvas border-border text-muted";
   };
 
@@ -213,7 +213,7 @@ export default function ProgressPage() {
               onClick={() => setTab("tracker")}
               className={cn(
                 "px-3 py-1.5 rounded-md font-medium inline-flex items-center gap-1.5 transition-colors",
-                tab === "tracker" ? "bg-accent text-white" : "text-muted hover:text-foreground"
+                tab === "tracker" ? "bg-[#00D9C0] text-[#06211E] font-semibold" : "text-muted hover:text-foreground"
               )}
             >
               <Target className="h-3.5 w-3.5" /> Tracker
@@ -222,7 +222,7 @@ export default function ProgressPage() {
               onClick={() => setTab("analytics")}
               className={cn(
                 "px-3 py-1.5 rounded-md font-medium inline-flex items-center gap-1.5 transition-colors",
-                tab === "analytics" ? "bg-accent text-white" : "text-muted hover:text-foreground"
+                tab === "analytics" ? "bg-[#00D9C0] text-[#06211E] font-semibold" : "text-muted hover:text-foreground"
               )}
             >
               <BarChart3 className="h-3.5 w-3.5" /> Analytics
@@ -276,9 +276,9 @@ export default function ProgressPage() {
             <Card className="p-3.5">
               <div className="text-[11px] text-muted flex items-center justify-between">
                 <span>Discipline Score</span>
-                <Award className="h-3.5 w-3.5 text-indigo-400" />
+                <Award className="h-3.5 w-3.5 text-[#00D9C0]" />
               </div>
-              <div className="text-2xl font-bold font-mono mt-1 text-indigo-400">
+              <div className="text-2xl font-bold font-mono mt-1 text-[#008F80] dark:text-[#00D9C0]">
                 {tracker?.discipline_score !== null && tracker?.discipline_score !== undefined
                   ? `${tracker.discipline_score}/100`
                   : "—"}
@@ -421,7 +421,7 @@ export default function ProgressPage() {
             <Card className="lg:col-span-5">
               <CardHeader>
                 <CardTitle className="flex items-center gap-1.5">
-                  <Calendar className="h-4 w-4 text-indigo-400" />
+                  <Calendar className="h-4 w-4 text-[#00D9C0]" />
                   35-Day Completion Heatmap
                 </CardTitle>
                 <span className="text-[10px] text-muted">Click day to review</span>
@@ -446,9 +446,9 @@ export default function ProgressPage() {
                       >
                         <span className="text-[10px] font-mono font-bold leading-none">{cell.date.slice(-2)}</span>
                         <div className="flex items-center gap-0.5 mt-1">
-                          {cell.has_start && <span className="h-1 w-1 rounded-full bg-cyan-400" />}
-                          {cell.has_report && <span className="h-1 w-1 rounded-full bg-amber-400" />}
-                          {cell.has_eod && <span className="h-1 w-1 rounded-full bg-fuchsia-400" />}
+                          {cell.has_start && <span className="h-1 w-1 rounded-full bg-[#00D9C0]" />}
+                          {cell.has_report && <span className="h-1 w-1 rounded-full bg-[#F59E0B]" />}
+                          {cell.has_eod && <span className="h-1 w-1 rounded-full bg-[#22C55E]" />}
                         </div>
                       </button>
                     );
@@ -456,9 +456,9 @@ export default function ProgressPage() {
                 </div>
                 <div className="flex items-center justify-between text-[10px] text-muted pt-2 border-t border-border">
                   <div className="flex items-center gap-2">
-                    <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-full bg-cyan-400" /> Start</span>
-                    <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-full bg-amber-400" /> Report</span>
-                    <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-full bg-fuchsia-400" /> EOD</span>
+                    <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-full bg-[#00D9C0]" /> Start</span>
+                    <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-full bg-[#F59E0B]" /> Report</span>
+                    <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-full bg-[#22C55E]" /> EOD</span>
                   </div>
                   <span>Darker green = higher %</span>
                 </div>
@@ -534,12 +534,12 @@ export default function ProgressPage() {
                     {analytics.discipline_trend?.length > 0 ? (
                       <ResponsiveContainer width="100%" height="100%">
                         <LineChart data={analytics.discipline_trend}>
-                          <CartesianGrid strokeDasharray="3 3" stroke="rgba(148,163,184,0.12)" />
-                          <XAxis dataKey="date" tick={{ fontSize: 10 }} tickFormatter={(v) => v.slice(5)} />
-                          <YAxis domain={[0, 100]} tick={{ fontSize: 10 }} />
-                          <Tooltip />
-                          <Line type="monotone" dataKey="discipline_score" name="Discipline" stroke="#6366F1" strokeWidth={2} dot={false} />
-                          <Line type="monotone" dataKey="habit_pct" name="Habits %" stroke="#10B981" strokeWidth={2} dot={false} />
+                          <CartesianGrid strokeDasharray="3 3" stroke="#293548" strokeOpacity={0.5} />
+                          <XAxis dataKey="date" tick={{ fontSize: 10, fill: "#94A3B8" }} tickFormatter={(v) => v.slice(5)} />
+                          <YAxis domain={[0, 100]} tick={{ fontSize: 10, fill: "#94A3B8" }} />
+                          <Tooltip contentStyle={{ backgroundColor: "var(--bg-surface)", border: "1px solid var(--border-subtle)", borderRadius: "8px", fontSize: "12px", color: "var(--text-primary)" }} />
+                          <Line type="monotone" dataKey="discipline_score" name="Discipline" stroke="#00D9C0" strokeWidth={2} dot={false} />
+                          <Line type="monotone" dataKey="habit_pct" name="Habits %" stroke="#22C55E" strokeWidth={2} dot={false} />
                         </LineChart>
                       </ResponsiveContainer>
                     ) : (

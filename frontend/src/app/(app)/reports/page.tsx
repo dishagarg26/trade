@@ -91,7 +91,7 @@ export default function ReportsPage() {
             className={cn(
               "px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors",
               activeTab === t.key
-                ? "bg-accent text-white border-accent"
+                ? "bg-[#00D9C0] text-[#06211E] border-[#00D9C0] font-semibold"
                 : "border-border bg-surface text-muted hover:text-foreground"
             )}
           >

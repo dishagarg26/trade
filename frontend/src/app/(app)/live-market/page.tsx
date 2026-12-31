@@ -313,7 +313,7 @@ export default function LiveMarketPage() {
               onClick={() => setProvider("binance")}
               className={cn(
                 "px-3 py-1 rounded-md text-xs font-medium transition-colors",
-                provider === "binance" ? "bg-accent text-white" : "text-muted hover:text-foreground"
+                provider === "binance" ? "bg-[#00D9C0] text-[#06211E] font-semibold" : "text-muted hover:text-foreground"
               )}
             >
               Binance Public
@@ -322,7 +322,7 @@ export default function LiveMarketPage() {
               onClick={() => setProvider("mt5")}
               className={cn(
                 "px-3 py-1 rounded-md text-xs font-medium transition-colors",
-                provider === "mt5" ? "bg-accent text-white" : "text-muted hover:text-foreground"
+                provider === "mt5" ? "bg-[#00D9C0] text-[#06211E] font-semibold" : "text-muted hover:text-foreground"
               )}
             >
               MetaTrader 5 (Broker)

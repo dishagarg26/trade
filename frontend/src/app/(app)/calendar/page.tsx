@@ -103,7 +103,7 @@ export default function CalendarPage() {
                     <span className="text-[11px] font-semibold text-muted">{dayNum}</span>
                     <div className="flex items-center gap-1">
                       {d.discipline_score !== null && d.discipline_score !== undefined && (
-                        <span className="text-[9px] font-mono font-bold px-1 rounded bg-indigo-500/20 text-indigo-400">
+                        <span className="text-[9px] font-mono font-bold px-1 rounded bg-[#00D9C0]/15 text-[#008F80] dark:text-[#00D9C0]">
                           D{d.discipline_score}
                         </span>
                       )}
@@ -121,9 +121,9 @@ export default function CalendarPage() {
                   {(hasHabits || anyRoutine) && (
                     <div className="flex items-center justify-between mt-1.5 pt-1 border-t border-border text-[9px] font-mono">
                       <div className="flex items-center gap-0.5">
-                        {d.has_start_routine && <span title="Start My Day done" className="px-1 rounded bg-cyan-500/20 text-cyan-400">S</span>}
-                        {d.has_report_card && <span title="Report Card done" className="px-1 rounded bg-amber-500/20 text-amber-400">R</span>}
-                        {d.has_eod_review && <span title="EOD Review done" className="px-1 rounded bg-fuchsia-500/20 text-fuchsia-400">E</span>}
+                        {d.has_start_routine && <span title="Start My Day done" className="px-1 rounded bg-[#00D9C0]/15 text-[#008F80] dark:text-[#00D9C0]">S</span>}
+                        {d.has_report_card && <span title="Report Card done" className="px-1 rounded bg-[#F59E0B]/15 text-[#D97706] dark:text-[#F59E0B]">R</span>}
+                        {d.has_eod_review && <span title="EOD Review done" className="px-1 rounded bg-[#22C55E]/15 text-[#16A34A] dark:text-[#22C55E]">E</span>}
                       </div>
                       {hasHabits && (
                         <span className="inline-flex items-center gap-0.5 text-muted">
@@ -142,11 +142,11 @@ export default function CalendarPage() {
 
       {/* Legend + Weekly Summaries */}
       <div className="flex items-center gap-4 text-[11px] text-muted flex-wrap">
-        <span className="inline-flex items-center gap-1"><span className="px-1 rounded bg-cyan-500/20 text-cyan-400 font-mono text-[9px]">S</span> Start My Day</span>
-        <span className="inline-flex items-center gap-1"><span className="px-1 rounded bg-amber-500/20 text-amber-400 font-mono text-[9px]">R</span> Report Card</span>
-        <span className="inline-flex items-center gap-1"><span className="px-1 rounded bg-fuchsia-500/20 text-fuchsia-400 font-mono text-[9px]">E</span> EOD Review</span>
-        <span className="inline-flex items-center gap-1"><Flame className="h-3 w-3 text-amber-400" /> Habits Done / Total</span>
-        <span className="inline-flex items-center gap-1"><span className="px-1 rounded bg-indigo-500/20 text-indigo-400 font-mono text-[9px]">D##</span> Discipline Score</span>
+        <span className="inline-flex items-center gap-1"><span className="px-1 rounded bg-[#00D9C0]/15 text-[#008F80] dark:text-[#00D9C0] font-mono text-[9px]">S</span> Start My Day</span>
+        <span className="inline-flex items-center gap-1"><span className="px-1 rounded bg-[#F59E0B]/15 text-[#D97706] dark:text-[#F59E0B] font-mono text-[9px]">R</span> Report Card</span>
+        <span className="inline-flex items-center gap-1"><span className="px-1 rounded bg-[#22C55E]/15 text-[#16A34A] dark:text-[#22C55E] font-mono text-[9px]">E</span> EOD Review</span>
+        <span className="inline-flex items-center gap-1"><Flame className="h-3 w-3 text-[#F59E0B]" /> Habits Done / Total</span>
+        <span className="inline-flex items-center gap-1"><span className="px-1 rounded bg-[#00D9C0]/15 text-[#008F80] dark:text-[#00D9C0] font-mono text-[9px]">D##</span> Discipline Score</span>
       </div>
 
       {data?.weekly_summaries?.length > 0 && (

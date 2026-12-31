@@ -46,7 +46,7 @@ export function TradeTargetWidget({ accountId }: { accountId?: string }) {
         {!t ? (
           <div className="py-5 text-center space-y-2 text-xs text-muted">
             <p>No active trade-count targets yet.</p>
-            <Link href="/goals#targets" className="inline-flex h-8 items-center rounded-lg bg-accent px-3 text-xs font-medium text-white">
+            <Link href="/goals#targets" className="inline-flex h-8 items-center rounded-lg bg-[#00D9C0] hover:bg-[#00BFA9] px-3 text-xs font-semibold text-[#06211E] transition-colors">
               Create Trade Target
             </Link>
           </div>
@@ -65,7 +65,7 @@ export function TradeTargetWidget({ accountId }: { accountId?: string }) {
 
             <div className="h-3 rounded-full bg-elevated overflow-hidden border border-border">
               <div
-                className="h-full bg-gradient-to-r from-indigo-500 via-violet-500 to-cyan-400 transition-all"
+                className="h-full bg-[#00D9C0] transition-all"
                 style={{ width: `${t.progress_pct}%` }}
               />
             </div>

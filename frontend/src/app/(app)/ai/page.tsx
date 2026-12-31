@@ -134,7 +134,7 @@ export default function AIAssistantPage() {
                     className={cn(
                       "max-w-[85%] rounded-2xl px-4 py-2.5 text-xs",
                       m.role === "user"
-                        ? "bg-accent text-white"
+                        ? "bg-[#00D9C0] text-[#06211E] font-medium"
                         : "bg-elevated border border-border text-foreground prose-edge"
                     )}
                   >

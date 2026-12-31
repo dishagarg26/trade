@@ -91,9 +91,9 @@ function statusVariant(st: string): "profit" | "cyan" | "loss" | "warn" | "outli
 }
 
 function scopeBadge(scope: string) {
-  if (scope === "live") return { label: "Real / Live", cls: "text-emerald-600 dark:text-emerald-400 border-emerald-500/40" };
-  if (scope === "demo") return { label: "Demo / Paper", cls: "text-cyan-600 dark:text-cyan-400 border-cyan-500/40" };
-  return { label: "Backtesting", cls: "text-fuchsia-600 dark:text-fuchsia-400 border-fuchsia-500/40" };
+  if (scope === "live") return { label: "Real / Live", cls: "text-[#16A34A] dark:text-[#22C55E] border-[#22C55E]/40" };
+  if (scope === "demo") return { label: "Demo / Paper", cls: "text-[#008F80] dark:text-[#00D9C0] border-[#00D9C0]/40" };
+  return { label: "Backtesting", cls: "text-[#D97706] dark:text-[#F59E0B] border-[#F59E0B]/40" };
 }
 
 export function TradeTargetPlanner() {
@@ -319,7 +319,7 @@ export function TradeTargetPlanner() {
       </div>
 
       {/* Non-overtrading reminder banner (#13) */}
-      <div className="rounded-xl border border-indigo-400/30 bg-indigo-500/10 px-3.5 py-2 text-[11px] flex items-center gap-2 text-indigo-700 dark:text-indigo-300">
+      <div className="rounded-lg border border-[#00D9C0]/30 bg-[#00D9C0]/10 px-3.5 py-2 text-[11px] flex items-center gap-2 text-[#007367] dark:text-[#7CEEE0]">
         <ShieldCheck className="h-4 w-4 shrink-0" />
         <span>
           <strong>Tracking goals only:</strong> Targets are never mandatory trading quotas. Prioritize A+ setups, risk limits, and discipline over hitting a trade count.
@@ -417,8 +417,8 @@ export function TradeTargetPlanner() {
                     setCalMonth(anchor.getMonth() + 1);
                   }}
                   className={cn(
-                    "text-left rounded-2xl border p-4 space-y-2.5 transition-all card-aurora",
-                    selected ? "border-cyan-400 ring-1 ring-cyan-400/40" : "border-border hover:border-indigo-400/60"
+                    "text-left rounded-[10px] border p-4 space-y-2.5 transition-colors bg-surface",
+                    selected ? "border-[#00D9C0] ring-1 ring-[#00D9C0]/30" : "border-border hover:border-border-strong"
                   )}
                 >
                   <div className="flex items-start justify-between gap-2">
@@ -437,7 +437,7 @@ export function TradeTargetPlanner() {
                   </div>
                   <div className="h-2 rounded-full bg-elevated overflow-hidden">
                     <div
-                      className="h-full bg-gradient-to-r from-indigo-500 via-violet-500 to-cyan-400 transition-all"
+                      className="h-full bg-[#00D9C0] transition-all"
                       style={{ width: `${t.progress_pct}%` }}
                     />
                   </div>
@@ -510,7 +510,7 @@ export function TradeTargetPlanner() {
                     </div>
                     <div className="relative h-4 rounded-full bg-elevated overflow-hidden border border-border">
                       <div
-                        className="h-full bg-gradient-to-r from-indigo-500 via-violet-500 to-cyan-400 transition-all duration-300"
+                        className="h-full bg-[#00D9C0] transition-all duration-300"
                         style={{ width: `${detail.progress_pct}%` }}
                       />
                     </div>
@@ -540,7 +540,7 @@ export function TradeTargetPlanner() {
                       { l: "Remaining", v: detail.remaining_trades.toLocaleString() },
                       { l: "Today's Trades", v: detail.today_trades.toLocaleString() },
                       { l: "Weekly / Monthly", v: `${detail.week_trades} / ${detail.month_trades}` },
-                      { l: "Progress", v: `${detail.progress_pct}%`, cls: "text-indigo-600 dark:text-indigo-400" },
+                      { l: "Progress", v: `${detail.progress_pct}%`, cls: "text-[#008F80] dark:text-[#00D9C0]" },
                       { l: "Remaining Trading Days", v: `${detail.remaining_trading_days}d` },
                       { l: "Required Pace / Day", v: `${detail.required_pace_per_day}/d` },
                       { l: "Historical Pace", v: `${detail.historical_pace_per_day}/d` },
@@ -562,13 +562,13 @@ export function TradeTargetPlanner() {
                   <CardContent className="h-64">
                     <ResponsiveContainer width="100%" height="100%">
                       <LineChart data={detail.cumulative_series || []}>
-                        <CartesianGrid strokeDasharray="3 3" stroke="rgba(148,163,184,0.12)" />
-                        <XAxis dataKey="date" tick={{ fontSize: 10 }} tickFormatter={(v) => v.slice(5)} />
-                        <YAxis tick={{ fontSize: 10 }} />
-                        <Tooltip />
-                        <Line type="monotone" dataKey="actual_cumulative" name="Actual" stroke="#10B981" strokeWidth={2.5} dot={false} />
-                        <Line type="monotone" dataKey="planned_cumulative" name="Planned" stroke="#6366F1" strokeWidth={2} strokeDasharray="4 4" dot={false} />
-                        <Line type="monotone" dataKey="pace_line" name="Even Pace" stroke="#06B6D4" strokeWidth={1.5} dot={false} />
+                        <CartesianGrid strokeDasharray="3 3" stroke="#293548" strokeOpacity={0.5} />
+                        <XAxis dataKey="date" tick={{ fontSize: 10, fill: "#94A3B8" }} tickFormatter={(v) => v.slice(5)} />
+                        <YAxis tick={{ fontSize: 10, fill: "#94A3B8" }} />
+                        <Tooltip contentStyle={{ backgroundColor: "var(--bg-surface)", border: "1px solid var(--border-subtle)", borderRadius: "8px", fontSize: "12px", color: "var(--text-primary)" }} />
+                        <Line type="monotone" dataKey="actual_cumulative" name="Actual" stroke="#22C55E" strokeWidth={2.25} dot={false} />
+                        <Line type="monotone" dataKey="planned_cumulative" name="Planned" stroke="#00D9C0" strokeWidth={2} strokeDasharray="4 4" dot={false} />
+                        <Line type="monotone" dataKey="pace_line" name="Even Pace" stroke="#94A3B8" strokeWidth={1.5} dot={false} />
                       </LineChart>
                     </ResponsiveContainer>
                   </CardContent>
@@ -579,12 +579,12 @@ export function TradeTargetPlanner() {
                   <CardContent className="h-64">
                     <ResponsiveContainer width="100%" height="100%">
                       <BarChart data={detail.daily_breakdown || []}>
-                        <CartesianGrid strokeDasharray="3 3" stroke="rgba(148,163,184,0.12)" />
-                        <XAxis dataKey="date" tick={{ fontSize: 10 }} tickFormatter={(v) => v.slice(5)} />
-                        <YAxis tick={{ fontSize: 10 }} allowDecimals={false} />
-                        <Tooltip />
-                        <Bar dataKey="planned" name="Planned" fill="#6366F1" radius={[4, 4, 0, 0]} />
-                        <Bar dataKey="actual" name="Actual" fill="#10B981" radius={[4, 4, 0, 0]} />
+                        <CartesianGrid strokeDasharray="3 3" stroke="#293548" strokeOpacity={0.5} />
+                        <XAxis dataKey="date" tick={{ fontSize: 10, fill: "#94A3B8" }} tickFormatter={(v) => v.slice(5)} />
+                        <YAxis tick={{ fontSize: 10, fill: "#94A3B8" }} allowDecimals={false} />
+                        <Tooltip contentStyle={{ backgroundColor: "var(--bg-surface)", border: "1px solid var(--border-subtle)", borderRadius: "8px", fontSize: "12px", color: "var(--text-primary)" }} />
+                        <Bar dataKey="planned" name="Planned" fill="#00D9C0" radius={[3, 3, 0, 0]} />
+                        <Bar dataKey="actual" name="Actual" fill="#22C55E" radius={[3, 3, 0, 0]} />
                       </BarChart>
                     </ResponsiveContainer>
                   </CardContent>
@@ -637,10 +637,10 @@ export function TradeTargetPlanner() {
                               : cell.is_holiday
                               ? "bg-amber-500/10 border-amber-500/30 hover:border-amber-400"
                               : cell.is_today
-                              ? "bg-indigo-500/15 border-indigo-400"
+                              ? "bg-[#00D9C0]/15 border-[#00D9C0]"
                               : cell.is_trading_day
-                              ? "bg-canvas border-border hover:border-cyan-400"
-                              : "bg-surface border-border hover:border-indigo-400/50"
+                              ? "bg-canvas border-border hover:border-[#00D9C0]/60"
+                              : "bg-surface border-border hover:border-border-strong"
                           )}
                         >
                           <div className="flex items-center justify-between">
@@ -649,8 +649,8 @@ export function TradeTargetPlanner() {
                           </div>
                           {inRange && (
                             <div className="font-mono leading-tight">
-                              <div className="text-emerald-600 dark:text-emerald-400 font-bold">A: {cell.actual}</div>
-                              <div className="text-indigo-600 dark:text-indigo-400">
+                              <div className="text-[#16A34A] dark:text-[#22C55E] font-bold">A: {cell.actual}</div>
+                              <div className="text-[#008F80] dark:text-[#00D9C0]">
                                 P: {cell.planned > 0 ? cell.planned : cell.suggested > 0 ? `~${cell.suggested}` : 0}
                               </div>
                             </div>
@@ -708,7 +708,7 @@ export function TradeTargetPlanner() {
                   className={cn(
                     "px-2.5 py-1 rounded-lg border font-mono text-[11px] transition-colors",
                     Number(form.target_count) === p
-                      ? "bg-indigo-500/20 border-indigo-400 text-indigo-700 dark:text-indigo-300 font-bold"
+                      ? "bg-[#00D9C0]/15 border-[#00D9C0] text-[#008F80] dark:text-[#00D9C0] font-bold"
                       : "border-border text-muted hover:text-foreground"
                   )}
                 >

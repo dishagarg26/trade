@@ -78,8 +78,8 @@ export default function SubscriptionPage() {
             </Button>
           )}
           <div className="flex items-center gap-1 rounded-lg border border-border p-1 bg-surface text-xs">
-            <button onClick={() => setCycle("monthly")} className={cn("px-3 py-1 rounded-md", cycle === "monthly" ? "bg-accent text-white" : "text-muted")}>Monthly</button>
-            <button onClick={() => setCycle("yearly")} className={cn("px-3 py-1 rounded-md", cycle === "yearly" ? "bg-accent text-white" : "text-muted")}>Yearly (Save 17%)</button>
+            <button onClick={() => setCycle("monthly")} className={cn("px-3 py-1 rounded-md font-medium", cycle === "monthly" ? "bg-[#00D9C0] text-[#06211E] font-semibold" : "text-muted")}>Monthly</button>
+            <button onClick={() => setCycle("yearly")} className={cn("px-3 py-1 rounded-md font-medium", cycle === "yearly" ? "bg-[#00D9C0] text-[#06211E] font-semibold" : "text-muted")}>Yearly (Save 17%)</button>
           </div>
         </div>
       </div>

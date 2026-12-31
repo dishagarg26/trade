@@ -48,11 +48,11 @@ export default function BacktestingAnalyticsPage() {
             <CardContent className="h-[280px]">
               <ResponsiveContainer width="100%" height="100%">
                 <AreaChart data={m.equity_curve}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="rgba(100,116,139,0.18)" />
-                  <XAxis dataKey="date" tick={{ fontSize: 10, fill: "#8494AB" }} />
-                  <YAxis tick={{ fontSize: 10, fill: "#8494AB" }} width={64} />
-                  <Tooltip />
-                  <Area type="monotone" dataKey="equity" stroke="#8B5CF6" fill="#8B5CF6" fillOpacity={0.22} />
+                  <CartesianGrid strokeDasharray="3 3" stroke="#293548" strokeOpacity={0.5} />
+                  <XAxis dataKey="date" tick={{ fontSize: 10, fill: "#94A3B8" }} />
+                  <YAxis tick={{ fontSize: 10, fill: "#94A3B8" }} width={64} />
+                  <Tooltip contentStyle={{ backgroundColor: "var(--bg-surface)", border: "1px solid var(--border-subtle)", borderRadius: "8px", fontSize: "12px", color: "var(--text-primary)" }} />
+                  <Area type="monotone" dataKey="equity" stroke="#00D9C0" strokeWidth={2} fill="#00D9C0" fillOpacity={0.18} />
                 </AreaChart>
               </ResponsiveContainer>
             </CardContent>

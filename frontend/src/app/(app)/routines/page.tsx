@@ -309,9 +309,9 @@ export default function DailyRoutinesPage() {
       {/* Tab Bar */}
       <div className="flex items-center gap-2 flex-wrap border-b border-border pb-2">
         {[
-          { id: "start", label: "Start My Day", icon: Sunrise, done: Boolean(rState?.start_my_day?.completed_at), activeCls: "text-cyan-600 dark:text-cyan-400 border-cyan-500" },
-          { id: "report", label: "Daily Report Card", icon: FileBarChart2, done: Boolean(rState?.report_card?.completed_at), activeCls: "text-amber-600 dark:text-amber-400 border-amber-500" },
-          { id: "eod", label: "End-of-Day Review", icon: Moon, done: Boolean(rState?.eod_review?.completed_at), activeCls: "text-fuchsia-600 dark:text-fuchsia-400 border-fuchsia-500" },
+          { id: "start", label: "Start My Day", icon: Sunrise, done: Boolean(rState?.start_my_day?.completed_at), activeCls: "text-[#008F80] dark:text-[#00D9C0] border-[#00D9C0]" },
+          { id: "report", label: "Daily Report Card", icon: FileBarChart2, done: Boolean(rState?.report_card?.completed_at), activeCls: "text-[#D97706] dark:text-[#F59E0B] border-[#F59E0B]" },
+          { id: "eod", label: "End-of-Day Review", icon: Moon, done: Boolean(rState?.eod_review?.completed_at), activeCls: "text-[#16A34A] dark:text-[#22C55E] border-[#22C55E]" },
         ].map((t) => (
           <button
             key={t.id}
@@ -439,7 +439,7 @@ export default function DailyRoutinesPage() {
                   max={10}
                   value={readiness}
                   onChange={(e) => setReadiness(Number(e.target.value))}
-                  className="w-full accent-indigo-500 mt-1"
+                  className="w-full accent-[#00D9C0] mt-1"
                 />
               </div>
               <div>
@@ -452,7 +452,7 @@ export default function DailyRoutinesPage() {
                       onClick={() => setReadinessMood(m)}
                       className={cn(
                         "px-2.5 py-1 rounded-full border text-[11px] transition-colors",
-                        readinessMood === m ? "bg-indigo-500/20 border-indigo-400 text-indigo-700 dark:text-indigo-300" : "border-border text-muted hover:text-foreground"
+                        readinessMood === m ? "bg-[#00D9C0]/15 border-[#00D9C0] text-[#008F80] dark:text-[#00D9C0] font-medium" : "border-border text-muted hover:text-foreground"
                       )}
                     >
                       {m}
@@ -762,7 +762,7 @@ export default function DailyRoutinesPage() {
                       onClick={() => toggleChip(eodEmotions, setEodEmotions, em)}
                       className={cn(
                         "px-2.5 py-1 rounded-full border text-[11px]",
-                        eodEmotions.includes(em) ? "bg-fuchsia-500/20 border-fuchsia-400 text-fuchsia-700 dark:text-fuchsia-300" : "border-border text-muted hover:text-foreground"
+                        eodEmotions.includes(em) ? "bg-[#00D9C0]/15 border-[#00D9C0] text-[#008F80] dark:text-[#00D9C0] font-medium" : "border-border text-muted hover:text-foreground"
                       )}
                     >
                       {em}
