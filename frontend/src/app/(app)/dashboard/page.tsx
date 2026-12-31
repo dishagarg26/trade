@@ -38,6 +38,7 @@ import {
   ChevronUp,
   ChevronDown,
   Filter,
+  CalendarDays,
 } from "lucide-react";
 import { apiFetch, buildQuery } from "@/lib/api";
 import { useAppStore } from "@/lib/store";
@@ -78,8 +79,46 @@ export default function DashboardPage() {
   const qc = useQueryClient();
   const { user, filters, setFilter, resetFilters, toast } = useAppStore();
   const currency = user?.preferences?.base_currency || "USD";
+  const displayTz = user?.preferences?.timezone || "UTC";
   const [customizeOpen, setCustomizeOpen] = useState(false);
   const [draftWidgets, setDraftWidgets] = useState<WidgetCfg[]>([]);
+  const [dailyView, setDailyView] = useState<"chart" | "table">("chart");
+
+  const toTzDateKey = (iso: string | null | undefined): string => {
+    if (!iso) return "";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return iso.slice(0, 10);
+    try {
+      return new Intl.DateTimeFormat("en-CA", {
+        timeZone: displayTz,
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+      }).format(d);
+    } catch {
+      return d.toISOString().slice(0, 10);
+    }
+  };
+
+  const toTzDateLabel = (iso: string | null | undefined): string => {
+    if (!iso) return "—";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return iso.slice(0, 10);
+    try {
+      return d.toLocaleDateString("en-US", {
+        timeZone: displayTz,
+        month: "short",
+        day: "2-digit",
+        year: "numeric",
+      });
+    } catch {
+      return d.toLocaleDateString("en-US", {
+        month: "short",
+        day: "2-digit",
+        year: "numeric",
+      });
+    }
+  };
 
   const { data: accounts = [] } = useQuery({
     queryKey: ["accounts"],
@@ -343,30 +382,98 @@ export default function DashboardPage() {
           </Card>
         );
 
-      case "daily_pnl":
+      case "daily_pnl": {
+        const dailyDesc = [...(m.daily_pnl || [])].reverse();
         return (
           <Card key={w.id} className="col-span-full lg:col-span-2">
-            <CardHeader>
-              <CardTitle>Daily Net P&amp;L</CardTitle>
-              <span className="text-[11px] text-muted">{m.trading_days} trading days</span>
+            <CardHeader className="flex-wrap gap-2">
+              <div className="flex items-center gap-2">
+                <CardTitle>Daily Net P&amp;L</CardTitle>
+                <span className="text-[11px] text-muted">{m.trading_days} trading days</span>
+              </div>
+              <div className="inline-flex rounded-lg border border-border bg-canvas p-0.5 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => setDailyView("chart")}
+                  className={cn(
+                    "px-2.5 py-0.5 rounded-md font-medium transition-colors",
+                    dailyView === "chart"
+                      ? "bg-elevated text-foreground border border-border"
+                      : "text-muted hover:text-foreground"
+                  )}
+                >
+                  Chart
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDailyView("table")}
+                  className={cn(
+                    "px-2.5 py-0.5 rounded-md font-medium transition-colors",
+                    dailyView === "table"
+                      ? "bg-elevated text-foreground border border-border"
+                      : "text-muted hover:text-foreground"
+                  )}
+                >
+                  Daily Log
+                </button>
+              </div>
             </CardHeader>
-            <CardContent className="h-[240px]">
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={m.daily_pnl}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="rgba(100,116,139,0.18)" />
-                  <XAxis dataKey="date" tick={{ fontSize: 10, fill: "#8494AB" }} />
-                  <YAxis tick={{ fontSize: 10, fill: "#8494AB" }} width={56} />
-                  <Tooltip contentStyle={tooltipStyle} formatter={(v: any) => formatCurrency(Number(v), currency, true)} />
-                  <Bar dataKey="net_pnl" radius={[4, 4, 0, 0]}>
-                    {m.daily_pnl.map((d: any, i: number) => (
-                      <Cell key={i} fill={d.net_pnl >= 0 ? "#10B981" : "#EF4444"} />
-                    ))}
-                  </Bar>
-                </BarChart>
-              </ResponsiveContainer>
-            </CardContent>
+            {dailyView === "chart" ? (
+              <CardContent className="h-[240px]">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={m.daily_pnl}>
+                    <CartesianGrid strokeDasharray="3 3" stroke="rgba(100,116,139,0.18)" />
+                    <XAxis dataKey="date" tick={{ fontSize: 10, fill: "#8494AB" }} />
+                    <YAxis tick={{ fontSize: 10, fill: "#8494AB" }} width={56} />
+                    <Tooltip contentStyle={tooltipStyle} formatter={(v: any) => formatCurrency(Number(v), currency, true)} />
+                    <Bar dataKey="net_pnl" radius={[4, 4, 0, 0]}>
+                      {m.daily_pnl.map((d: any, i: number) => (
+                        <Cell key={i} fill={d.net_pnl >= 0 ? "#10B981" : "#EF4444"} />
+                      ))}
+                    </Bar>
+                  </BarChart>
+                </ResponsiveContainer>
+              </CardContent>
+            ) : (
+              <CardContent className="p-0 h-[240px] overflow-auto">
+                <table className="w-full text-xs">
+                  <thead className="sticky top-0 bg-elevated text-muted border-b border-border">
+                    <tr>
+                      <th className="text-left px-4 py-2 font-medium">Date</th>
+                      <th className="text-right px-3 py-2 font-medium">Trades</th>
+                      <th className="text-right px-3 py-2 font-medium">W / L</th>
+                      <th className="text-right px-3 py-2 font-medium">Win Rate</th>
+                      <th className="text-right px-4 py-2 font-medium">Net P&amp;L</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {dailyDesc.map((d: any) => {
+                      const wr = d.trades > 0 ? Math.round((d.wins / d.trades) * 100) : 0;
+                      return (
+                        <tr key={d.date} className="border-b border-border/50 hover:bg-elevated/30">
+                          <td className="px-4 py-1.5 font-mono">
+                            <Link href={`/journal?date=${d.date}`} className="text-accent hover:underline">
+                              {d.date}
+                            </Link>
+                          </td>
+                          <td className="px-3 py-1.5 text-right font-mono">{d.trades}</td>
+                          <td className="px-3 py-1.5 text-right font-mono text-muted">
+                            {d.wins}W / {d.losses}L
+                          </td>
+                          <td className="px-3 py-1.5 text-right font-mono">{wr}%</td>
+                          <td className={cn("px-4 py-1.5 text-right font-mono font-semibold tabular-nums", pnlClass(d.net_pnl))}>
+                            {formatCurrency(d.net_pnl, currency, true)}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </CardContent>
+            )}
           </Card>
         );
+      }
 
       case "drawdown_chart":
         return (
@@ -476,14 +583,15 @@ export default function DashboardPage() {
           </Card>
         );
 
-      case "calendar_mini":
+      case "calendar_mini": {
+        const dailyRows = [...(m.daily_pnl || [])].reverse();
         return (
           <Card key={w.id} className="col-span-full">
             <CardHeader>
-              <CardTitle>Recent Daily Performance Strip</CardTitle>
+              <CardTitle>Recent Daily Performance &amp; Date Log</CardTitle>
               <Link href="/calendar" className="text-xs text-accent hover:underline">Open Full Calendar →</Link>
             </CardHeader>
-            <CardContent>
+            <CardContent className="space-y-4">
               <div className="grid grid-cols-4 sm:grid-cols-7 lg:grid-cols-10 gap-2">
                 {m.daily_pnl.slice(-20).map((d: any) => (
                   <Link
@@ -506,9 +614,56 @@ export default function DashboardPage() {
                   </Link>
                 ))}
               </div>
+
+              {dailyRows.length > 0 && (
+                <div className="rounded-xl border border-border overflow-hidden">
+                  <div className="max-h-[240px] overflow-auto">
+                    <table className="w-full text-xs">
+                      <thead className="sticky top-0 bg-elevated text-muted border-b border-border">
+                        <tr>
+                          <th className="text-left px-4 py-2 font-medium">Date</th>
+                          <th className="text-right px-3 py-2 font-medium">Trades</th>
+                          <th className="text-right px-3 py-2 font-medium">W / L</th>
+                          <th className="text-right px-3 py-2 font-medium">Win Rate</th>
+                          <th className="text-right px-3 py-2 font-medium">Gross P&amp;L</th>
+                          <th className="text-right px-3 py-2 font-medium">Net P&amp;L</th>
+                          <th className="text-right px-4 py-2 font-medium">Daily Update</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {dailyRows.map((d: any) => {
+                          const wr = d.trades > 0 ? Math.round((d.wins / d.trades) * 100) : 0;
+                          return (
+                            <tr key={d.date} className="border-b border-border/50 last:border-0 hover:bg-elevated/30">
+                              <td className="px-4 py-2 font-mono font-medium whitespace-nowrap">{d.date}</td>
+                              <td className="px-3 py-2 text-right font-mono">{d.trades}</td>
+                              <td className="px-3 py-2 text-right font-mono text-muted whitespace-nowrap">
+                                {d.wins}W / {d.losses}L
+                              </td>
+                              <td className="px-3 py-2 text-right font-mono">{wr}%</td>
+                              <td className={cn("px-3 py-2 text-right font-mono tabular-nums whitespace-nowrap", pnlClass(d.gross_pnl))}>
+                                {formatCurrency(d.gross_pnl, currency, true)}
+                              </td>
+                              <td className={cn("px-3 py-2 text-right font-mono font-semibold tabular-nums whitespace-nowrap", pnlClass(d.net_pnl))}>
+                                {formatCurrency(d.net_pnl, currency, true)}
+                              </td>
+                              <td className="px-4 py-2 text-right whitespace-nowrap">
+                                <Link href={`/journal?date=${d.date}`} className="text-[11px] text-accent hover:underline font-medium">
+                                  Journal →
+                                </Link>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
             </CardContent>
           </Card>
         );
+      }
 
       case "strategy_perf":
         return (
@@ -570,31 +725,45 @@ export default function DashboardPage() {
               <table className="w-full text-xs">
                 <thead className="bg-elevated/50 text-muted border-b border-border">
                   <tr>
-                    <th className="text-left px-4 py-2 font-medium">Symbol</th>
+                    <th className="text-left px-4 py-2 font-medium whitespace-nowrap">Date</th>
+                    <th className="text-left px-3 py-2 font-medium">Symbol</th>
                     <th className="text-left px-3 py-2 font-medium">Side</th>
                     <th className="text-left px-3 py-2 font-medium">Status</th>
-                    <th className="text-right px-3 py-2 font-medium">R-Mult</th>
-                    <th className="text-right px-4 py-2 font-medium">Net P&amp;L</th>
+                    <th className="text-right px-3 py-2 font-medium whitespace-nowrap">R-Mult</th>
+                    <th className="text-right px-4 py-2 font-medium whitespace-nowrap">Net P&amp;L</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {dash.recent_trades.map((t: any) => (
-                    <tr key={t.id} className="border-b border-border/50 hover:bg-elevated/30">
-                      <td className="px-4 py-2">
-                        <Link href={`/trades/${t.id}`} className="font-semibold text-foreground hover:text-accent">
-                          {t.symbol}
-                        </Link>
-                      </td>
-                      <td className="px-3 py-2">
-                        <Badge variant={t.direction === "long" ? "profit" : "loss"}>{t.direction.toUpperCase()}</Badge>
-                      </td>
-                      <td className="px-3 py-2 capitalize text-muted">{t.status}</td>
-                      <td className="px-3 py-2 text-right font-mono">{t.r_multiple !== null ? `${t.r_multiple}R` : "—"}</td>
-                      <td className={cn("px-4 py-2 text-right font-mono font-semibold tabular-nums", pnlClass(t.net_pnl))}>
-                        {formatCurrency(t.net_pnl, currency, true)}
-                      </td>
-                    </tr>
-                  ))}
+                  {dash.recent_trades.map((t: any) => {
+                    const ts = t.exit_time || t.entry_time;
+                    const dayKey = toTzDateKey(ts);
+                    return (
+                      <tr key={t.id} className="border-b border-border/50 hover:bg-elevated/30">
+                        <td className="px-4 py-2 whitespace-nowrap font-mono text-[11px] text-muted">
+                          {dayKey ? (
+                            <Link href={`/journal?date=${dayKey}`} className="hover:text-accent hover:underline">
+                              {toTzDateLabel(ts)}
+                            </Link>
+                          ) : (
+                            "—"
+                          )}
+                        </td>
+                        <td className="px-3 py-2">
+                          <Link href={`/trades/${t.id}`} className="font-semibold text-foreground hover:text-accent">
+                            {t.symbol}
+                          </Link>
+                        </td>
+                        <td className="px-3 py-2">
+                          <Badge variant={t.direction === "long" ? "profit" : "loss"}>{t.direction.toUpperCase()}</Badge>
+                        </td>
+                        <td className="px-3 py-2 capitalize text-muted">{t.status}</td>
+                        <td className="px-3 py-2 text-right font-mono">{t.r_multiple !== null ? `${t.r_multiple}R` : "—"}</td>
+                        <td className={cn("px-4 py-2 text-right font-mono font-semibold tabular-nums whitespace-nowrap", pnlClass(t.net_pnl))}>
+                          {formatCurrency(t.net_pnl, currency, true)}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </CardContent>
@@ -665,9 +834,9 @@ export default function DashboardPage() {
       </div>
 
       {/* Filters */}
-      <Card className="p-3">
-        <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2 items-end">
-          <div className="flex items-center gap-1.5 text-xs font-semibold text-muted self-center col-span-2 sm:col-span-1">
+      <Card className="p-3 space-y-2.5">
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-7 gap-2 items-center">
+          <div className="flex items-center gap-1.5 text-xs font-semibold text-muted col-span-2 sm:col-span-3 lg:col-span-1">
             <Filter className="h-3.5 w-3.5" /> Filters
           </div>
           <Select value={filters.account_id} onChange={(e) => setFilter("account_id", e.target.value)} className="h-8 text-xs">
@@ -710,7 +879,29 @@ export default function DashboardPage() {
             onChange={(e) => setFilter("symbol", e.target.value)}
             className="h-8 text-xs"
           />
-          <Button variant="ghost" size="sm" onClick={resetFilters} className="h-8">
+        </div>
+
+        {/* Date Range Filter Row (records filtered daily by entry date) */}
+        <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-border/50">
+          <div className="flex items-center gap-1.5 text-xs font-medium text-muted">
+            <CalendarDays className="h-3.5 w-3.5" /> Date Range
+          </div>
+          <Input
+            type="date"
+            aria-label="From date"
+            value={filters.date_from}
+            onChange={(e) => setFilter("date_from", e.target.value)}
+            className="h-8 text-xs w-[150px]"
+          />
+          <span className="text-[11px] text-muted">to</span>
+          <Input
+            type="date"
+            aria-label="To date"
+            value={filters.date_to}
+            onChange={(e) => setFilter("date_to", e.target.value)}
+            className="h-8 text-xs w-[150px]"
+          />
+          <Button variant="ghost" size="sm" onClick={resetFilters} className="h-8 ml-auto">
             <RotateCcw className="h-3.5 w-3.5" /> Reset
           </Button>
         </div>
